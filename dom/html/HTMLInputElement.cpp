@@ -5009,6 +5009,7 @@ HTMLInputElement::HandleTypeChange(uint8_t aNewType, bool aNotify)
   nsTextEditorState::SelectionProperties sp;
 
   if (GetEditorState()) {
+    mInputData.mState->SyncUpSelectionPropertiesBeforeDestruction();
     sp = mInputData.mState->GetSelectionProperties();
   }
 
