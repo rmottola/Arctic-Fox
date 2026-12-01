@@ -4916,9 +4916,20 @@ ContentParent::TransmitPermissionsFor(nsIChannel* aChannel)
   rv = ssm->GetChannelResultPrincipal(aChannel, getter_AddRefs(principal));
   NS_ENSURE_SUCCESS(rv, rv);
 
+  rv = TransmitPermissionsForPrincipal(principal);
+  NS_ENSURE_SUCCESS(rv, rv);
+#endif
+
+  return NS_OK;
+}
+
+nsresult
+ContentParent::TransmitPermissionsForPrincipal(nsIPrincipal* aPrincipal)
+{
+#ifdef MOZ_PERMISSIONS
   // Create the key, and send it down to the content process.
   nsAutoCString key;
-  nsPermissionManager::GetKeyForPrincipal(principal, key);
+  nsPermissionManager::GetKeyForPrincipal(aPrincipal, key);
   EnsurePermissionsByKey(key);
 #endif
 
