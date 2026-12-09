@@ -6,6 +6,7 @@
 
 UNIFIED_SOURCES += [
     'TestLocaleService.cpp',
+    'TestLocaleServiceNegotiate.cpp',
 ]
 
 LOCAL_INCLUDES += [
