@@ -1,0 +1,49 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+export LC_ALL=C
+
+export CC="gcc -march=skylake"
+export CXX="g++ -march=skylake"
+
+mk_add_options MOZ_PARALLEL_BUILD=4
+
+ac_add_options --disable-crashreporter
+ac_add_options --disable-tests
+ac_add_options --disable-debug
+ac_add_options --disable-updater
+ac_add_options --disable-mozril-geoloc
+ac_add_options --enable-webrtc
+ac_add_options --disable-safe-browsing
+ac_add_options --disable-parental-controls
+ac_add_options --enable-release
+ac_add_options --disable-necko-wifi
+ac_add_options --disable-gamepad
+ac_add_options --disable-dbus
+ac_add_options --disable-gconf
+ac_add_options --disable-pulseaudio
+ac_add_options --enable-strip
+ac_add_options --enable-install-strip
+ac_add_options --enable-application=browser
+ac_add_options --with-branding=browser/branding/arcticfox
+
+ac_add_options --enable-optimize
+
+# gtk3 now supported and default, but gtk2 just looks better
+#ac_add_options --enable-default-toolkit=cairo-gtk2
+
+# Issue 162 - not generally needed, but pops up in certain configurations
+#ac_add_options --disable-precompiled-startupcache
+
+# System libraries
+#ac_add_options --with-system-nspr
+#ac_add_options --with-system-nss
+#ac_add_options --with-system-icu
+#ac_add_options --with-system-zlib
+#ac_add_options --with-system-bz2
+#ac_add_options --enable-system-hunspell
+#ac_add_options --enable-system-sqlite
+#ac_add_options --enable-system-ffi
+#ac_add_options --enable-system-cairo
+#ac_add_options --enable-system-pixman
