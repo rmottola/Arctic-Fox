@@ -315,19 +315,8 @@ Any line which doesn't follow the format above would be ignored like comment.
 * Properties implemented but not in geckolib:
   * counter-reset property:
     * test_bug829816.html [8]
-    * test_compute_data_with_start_struct.html `counter-reset` [2]
-    * test_inherit_computation.html `counter-reset` [2]
-    * test_inherit_storage.html `counter-reset` [2]
-    * test_initial_computation.html `counter-reset` [4]
-    * test_initial_storage.html `counter-reset` [4]
     * test_value_storage.html `counter-reset` [30]
   * counter-increment property:
-    * test_parse_ident.html [133]
-    * test_compute_data_with_start_struct.html `counter-increment` [2]
-    * test_inherit_computation.html `counter-increment` [2]
-    * test_inherit_storage.html `counter-increment` [2]
-    * test_initial_computation.html `counter-increment` [4]
-    * test_initial_storage.html `counter-increment` [4]
     * test_value_storage.html `counter-increment` [30]
   * clip property
     * test_compute_data_with_start_struct.html `clip` [2]
@@ -506,9 +495,7 @@ Any line which doesn't follow the format above would be ignored like comment.
     * test_selectors.html `TypeError` [1]
 * issues arround font shorthand servo/servo#15032 servo/servo#15036
   * test_bug377947.html [2]
-  * test_inherit_storage.html `for property 'font-` [2]
-  * test_initial_storage.html `for property 'font-` [1]
-  * test_value_storage.html `'font'` [171]
+  * test_value_storage.html `'font'` [144]
   * test_shorthand_property_getters.html `font shorthand` [2]
   * test_system_font_serialization.html [11]
 * test_value_storage.html `font-size: calc(`: clamp negative value servo/servo#15296 [4]
