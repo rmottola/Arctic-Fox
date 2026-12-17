@@ -28,6 +28,8 @@ skip-if(d2d) pref(layers.acceleration.disabled,true) == blur-cap-large-radius-on
 == drop-shadow.html drop-shadow-ref.html
 == drop-shadow-default-color.html drop-shadow-default-color-ref.html
 == drop-shadow-negative-offset.html drop-shadow-negative-offset-ref.html
+== filter-on-huge-bbox.html pass.svg
+== filter-on-outer-svg.html pass.svg
 fuzzy-if(d2d,1,10000) == grayscale.html grayscale-ref.html
 fuzzy-if(d2d,1,10000) == grayscale-one.html grayscale-one-ref.html
 fuzzy-if(d2d,1,10000) == grayscale-over-one.html grayscale-over-one-ref.html
