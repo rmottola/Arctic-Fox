@@ -24,12 +24,6 @@ using CSSToLayoutDeviceScale from "Units.h";
 namespace mozilla {
 namespace dom {
 
-union OptionalID
-{
-  nsID;
-  void_t;
-};
-
 struct MessagePortIdentifier
 {
   nsID uuid;
