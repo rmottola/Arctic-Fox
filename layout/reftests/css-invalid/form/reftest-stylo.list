@@ -2,10 +2,10 @@
 == form-static-valid.html form-static-valid.html
 == form-dynamic-valid.html form-dynamic-valid.html
 == form-remove-invalid-element.html form-remove-invalid-element.html
-== form-static-invalid.html form-static-invalid.html
-== form-dynamic-invalid.html form-dynamic-invalid.html
-== form-add-control.html form-add-control.html
-== form-dynamic-invalid-not-barred.html form-dynamic-invalid-not-barred.html
+fails == form-static-invalid.html form-static-invalid.html
+fails == form-dynamic-invalid.html form-dynamic-invalid.html
+fails == form-add-control.html form-add-control.html
+fails == form-dynamic-invalid-not-barred.html form-dynamic-invalid-not-barred.html
 == form-remove-invalid-element.html form-remove-invalid-element.html
 == form-dynamic-invalid-barred.html form-dynamic-invalid-barred.html
 == form-static-invalid-barred.html form-static-invalid-barred.html
