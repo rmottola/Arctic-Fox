@@ -25,6 +25,7 @@
 #include "mozilla/FileUtils.h"
 #include "nsNetCID.h"
 #include "nsXULAppAPI.h"
+#include "nsNetUtil.h" // RM FIXME
 
 typedef mozilla::ipc::FileDescriptor::PlatformHandleType FileHandleType;
 
