@@ -38,6 +38,10 @@
 typedef UInt32 AudioFormatFlags;
 #endif
 
+#if MAC_OS_X_VERSION_MIN_REQUIRED < 1070
+#define DISPATCH_QUEUE_SERIAL NULL
+#endif
+
 #define AU_OUT_BUS    0
 #define AU_IN_BUS     1
 
