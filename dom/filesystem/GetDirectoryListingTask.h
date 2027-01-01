@@ -36,7 +36,8 @@ public:
 
 private:
   // If aDirectoryOnly is set, we should ensure that the target is a directory.
-  GetDirectoryListingTaskChild(FileSystemBase* aFileSystem,
+  GetDirectoryListingTaskChild(nsIGlobalObject* aGlobalObject,
+                               FileSystemBase* aFileSystem,
                                Directory* aDirectory,
                                nsIFile* aTargetPath,
                                const nsAString& aFilters);
@@ -68,6 +69,9 @@ public:
          const FileSystemGetDirectoryListingParams& aParam,
          FileSystemRequestParent* aParent,
          ErrorResult& aRv);
+
+  nsresult
+  GetTargetPath(nsAString& aPath) const override;
 
 private:
   GetDirectoryListingTaskParent(FileSystemBase* aFileSystem,

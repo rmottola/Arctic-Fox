@@ -47,6 +47,7 @@ DocGroup::GetKey(nsIPrincipal* aPrincipal, nsACString& aKey)
 void
 DocGroup::RemoveDocument(nsIDocument* aDocument)
 {
+  MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(mDocuments.Contains(aDocument));
   mDocuments.RemoveElement(aDocument);
 }
@@ -78,7 +79,7 @@ DocGroup::EventTargetFor(TaskCategory aCategory) const
 }
 
 AbstractThread*
-DocGroup::AbstractMainThreadForImpl(TaskCategory aCategory)
+DocGroup::AbstractMainThreadFor(TaskCategory aCategory)
 {
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
   return mTabGroup->AbstractMainThreadFor(aCategory);

@@ -35,7 +35,9 @@ public:
   NS_IMETHOD IsDataFlavorSupported(const char *aDataFlavor, bool *_retval);
   NS_IMETHOD GetNumDropItems(uint32_t * aNumItems);
 
+#if defined(MAC_OS_X_VERSION_10_7) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_7
   void DragMovedWithView(NSDraggingSession* aSession, NSPoint aPoint);
+#endif
 
 protected:
   virtual ~nsDragService();

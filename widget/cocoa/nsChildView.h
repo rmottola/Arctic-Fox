@@ -115,6 +115,7 @@ MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_6
 @end
 #endif
 
+
 // The following section, required to support fluid swipe tracking on OS X 10.7
 // and up, contains defines/declarations that are only available on 10.7 and up.
 // [NSEvent trackSwipeEventWithOptions:...] also requires that the compiler
@@ -133,10 +134,6 @@ MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_6
 enum {
    NSFullScreenWindowMask = 1 << 14
 };
-
-@interface NSWindow (LionWindowFeatures)
-- (NSRect)convertRectToScreen:(NSRect)aRect;
-@end
 
 #ifdef __LP64__
 enum {
@@ -171,7 +168,9 @@ typedef NSInteger NSEventGestureAxis;
                               mozAccessible,
 #endif
                               mozView, NSTextInputClient,
+#if defined(MAC_OS_X_VERSION_10_7) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_7
                               NSDraggingSource, NSDraggingDestination,
+#endif
                               NSPasteboardItemDataProvider>
 {
 @private
@@ -464,7 +463,6 @@ public:
                       void* aCallbackData,
                       uint32_t aGeckoKeyCode,
                       uint32_t aCocoaKeyCode);
-  virtual nsIMEUpdatePreference GetIMEUpdatePreference() override;
 
   virtual nsTransparencyMode GetTransparencyMode() override;
   virtual void                SetTransparencyMode(nsTransparencyMode aMode) override;

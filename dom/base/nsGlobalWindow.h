@@ -477,7 +477,7 @@ public:
   // If in doubt, return true.
   static bool MayResolve(jsid aId);
 
-  void GetOwnPropertyNames(JSContext* aCx, nsTArray<nsString>& aNames,
+  void GetOwnPropertyNames(JSContext* aCx, JS::AutoIdVector& aNames,
                            mozilla::ErrorResult& aRv);
 
   // Object Management
@@ -951,7 +951,7 @@ public:
   GetPaintWorklet(mozilla::ErrorResult& aRv);
 
   void
-  GetAppLocales(nsTArray<nsString>& aLocales);
+  GetAppLocalesAsBCP47(nsTArray<nsString>& aLocales);
 
 #ifdef ENABLE_INTL_API
   mozilla::dom::IntlUtils*

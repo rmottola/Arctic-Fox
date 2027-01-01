@@ -1056,7 +1056,7 @@ public:
     MOZ_ASSERT(aWorkerPrivate);
   }
 
-  void Shutdown() override
+  void Shutdown(JSContext* cx) override
   {
     // The CC is shut down, and the superclass destructor will GC, so make sure
     // we don't try to CC again.
@@ -2827,7 +2827,7 @@ WorkerThreadPrimaryRunnable::Run()
 
   char stackBaseGuess;
 
-  PR_SetCurrentThreadName("DOM Worker");
+  NS_SetCurrentThreadName("DOM Worker");
 
   nsAutoCString threadName;
   threadName.AssignLiteral("DOM Worker '");

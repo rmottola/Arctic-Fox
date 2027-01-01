@@ -29,10 +29,7 @@ public:
 
   virtual void Initialize(const Data& aData) override;
 
-  virtual CompositableForwarder* GetForwarder() override
-  {
-    return Manager()->WrBridge();
-  }
+  virtual CompositableForwarder* GetForwarder() override;
 
   virtual void AttachCompositable() override;
 
@@ -45,7 +42,7 @@ protected:
 
 public:
   Layer* GetLayer() override { return this; }
-  void RenderLayer() override;
+  void RenderLayer(wr::DisplayListBuilder& aBuilder) override;
 
 protected:
   uint64_t mExternalImageId;

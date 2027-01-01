@@ -34,7 +34,7 @@
 #include "EventListenerService.h"
 #include "GeckoProfiler.h"
 #ifdef MOZ_GECKO_PROFILER
-#include "ProfilerMarkers.h"
+#include "ProfilerMarkerPayload.h"
 #endif
 #include "nsCOMArray.h"
 #include "nsCOMPtr.h"
@@ -1296,10 +1296,10 @@ EventListenerManager::HandleEventInternal(nsPresContext* aPresContext,
               // do this extra work when we're not profiling.
               nsAutoString typeStr;
               (*aDOMEvent)->GetType(typeStr);
-              PROFILER_LABEL_PRINTF("EventListenerManager", "HandleEventInternal",
-                                    js::ProfileEntry::Category::EVENTS,
-                                    "%s",
-                                    NS_LossyConvertUTF16toASCII(typeStr).get());
+              NS_LossyConvertUTF16toASCII typeCStr(typeStr);
+              PROFILER_LABEL_DYNAMIC("EventListenerManager", "HandleEventInternal",
+                                     js::ProfileEntry::Category::EVENTS,
+                                     typeCStr.get());
               TimeStamp startTime = TimeStamp::Now();
 
               rv = HandleEventSubType(listener, *aDOMEvent, aCurrentTarget);

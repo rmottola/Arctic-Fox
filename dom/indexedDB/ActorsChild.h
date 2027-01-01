@@ -215,6 +215,13 @@ private:
   DeallocPBackgroundIDBDatabaseChild(PBackgroundIDBDatabaseChild* aActor)
                                      override;
 
+  mozilla::ipc::IPCResult
+  RecvPBackgroundIDBDatabaseConstructor(
+                                    PBackgroundIDBDatabaseChild* aActor,
+                                    const DatabaseSpec& aSpec,
+                                    PBackgroundIDBFactoryRequestChild* aRequest)
+                                    override;
+
   bool
   SendDeleteMe() = delete;
 };
@@ -358,8 +365,7 @@ private:
   ActorDestroy(ActorDestroyReason aWhy) override;
 
   virtual PBackgroundIDBDatabaseFileChild*
-  AllocPBackgroundIDBDatabaseFileChild(PBlobChild* aBlobChild)
-                                       override;
+  AllocPBackgroundIDBDatabaseFileChild(const IPCBlob& aIPCBlob) override;
 
   virtual bool
   DeallocPBackgroundIDBDatabaseFileChild(

@@ -387,6 +387,7 @@ class ModuleEnvironmentObject : public EnvironmentObject
     static const uint32_t MODULE_SLOT = 1;
 
     static const ObjectOps objectOps_;
+    static const ClassOps classOps_;
 
   public:
     static const Class class_;
@@ -418,8 +419,8 @@ class ModuleEnvironmentObject : public EnvironmentObject
                                          MutableHandle<PropertyDescriptor> desc);
     static bool deleteProperty(JSContext* cx, HandleObject obj, HandleId id,
                                ObjectOpResult& result);
-    static bool enumerate(JSContext* cx, HandleObject obj, AutoIdVector& properties,
-                          bool enumerableOnly);
+    static bool newEnumerate(JSContext* cx, HandleObject obj, AutoIdVector& properties,
+                             bool enumerableOnly);
 };
 
 typedef Rooted<ModuleEnvironmentObject*> RootedModuleEnvironmentObject;
@@ -872,13 +873,13 @@ class DebugEnvironmentProxy : public ProxyObject
      * The enclosing environment on the dynamic environment chain. This slot is analogous
      * to the ENCLOSING_ENV_SLOT of a EnvironmentObject.
      */
-    static const unsigned ENCLOSING_EXTRA = 0;
+    static const unsigned ENCLOSING_SLOT = 0;
 
     /*
      * NullValue or a dense array holding the unaliased variables of a function
      * frame that has been popped.
      */
-    static const unsigned SNAPSHOT_EXTRA = 1;
+    static const unsigned SNAPSHOT_SLOT = 1;
 
   public:
     static DebugEnvironmentProxy* create(JSContext* cx, EnvironmentObject& env,

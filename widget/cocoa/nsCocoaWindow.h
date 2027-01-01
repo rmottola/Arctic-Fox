@@ -39,6 +39,7 @@ typedef NSInteger NSWindowAnimationBehavior;
 @interface NSWindow (LionWindowFeatures)
 - (void)setAnimationBehavior:(NSWindowAnimationBehavior)newAnimationBehavior;
 - (void)toggleFullScreen:(id)sender;
+- (NSRect)convertRectToScreen:(NSRect)aRect;
 @end
 
 typedef struct NSEdgeInsets {

@@ -337,6 +337,7 @@ nsDragService::InvokeDragSessionImpl(nsIArray* aTransferableArray,
   NSPoint draggingPoint;
   NSImage* image = ConstructDragImage(mSourceNode, aDragRgn, &draggingPoint);
 
+#if defined(MAC_OS_X_VERSION_10_7) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_7
   NSRect localDragRect = image.alignmentRect;
   localDragRect.origin.x = draggingPoint.x;
   localDragRect.origin.y = draggingPoint.y - localDragRect.size.height;
@@ -352,6 +353,7 @@ nsDragService::InvokeDragSessionImpl(nsIArray* aTransferableArray,
                                              event:mNativeDragEvent
                                             source:mNativeDragView];
   draggingSession.animatesToStartingPositionsOnCancelOrFail = YES;
+#endif // 10.7 dragging
 
   return NS_OK;
 
@@ -646,6 +648,7 @@ nsDragService::UpdateDragImage(nsIDOMNode* aImage, int32_t aImageX, int32_t aIma
   return NS_OK;
 }
 
+#if defined(MAC_OS_X_VERSION_10_7) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_7
 void
 nsDragService::DragMovedWithView(NSDraggingSession* aSession, NSPoint aPoint)
 {
@@ -702,6 +705,7 @@ nsDragService::DragMovedWithView(NSDraggingSession* aSession, NSPoint aPoint)
 
   DragMoved(devPoint.x, devPoint.y);
 }
+#endif
 
 NS_IMETHODIMP
 nsDragService::EndDragSession(bool aDoneDrag, uint32_t aKeyModifiers)

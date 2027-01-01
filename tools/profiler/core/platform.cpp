@@ -17,51 +17,54 @@
 #include "mozilla/UniquePtr.h"
 #include "mozilla/Vector.h"
 #include "GeckoProfiler.h"
+#include "GeckoProfilerReporter.h"
 #include "ProfilerIOInterposeObserver.h"
 #include "mozilla/StackWalk.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/ThreadLocal.h"
 #include "mozilla/TimeStamp.h"
-#include "mozilla/Sprintf.h"
 #include "mozilla/StaticPtr.h"
 #include "PseudoStack.h"
 #include "ThreadInfo.h"
 #include "nsIHttpProtocolHandler.h"
 #include "nsIObserverService.h"
-#include "nsIProfileSaveEvent.h"
 #include "nsIXULAppInfo.h"
 #include "nsIXULRuntime.h"
 #include "nsDirectoryServiceUtils.h"
 #include "nsDirectoryServiceDefs.h"
+#include "nsMemoryReporterManager.h"
 #include "nsXULAppAPI.h"
 #include "nsProfilerStartParams.h"
 #include "mozilla/Services.h"
 #include "nsThreadUtils.h"
-#include "ProfileGatherer.h"
-#include "ProfilerMarkers.h"
+#include "ProfilerMarkerPayload.h"
 #include "shared-libraries.h"
+#include "prtime.h"
 
 #ifdef MOZ_TASK_TRACER
 #include "GeckoTaskTracer.h"
 #endif
 
-#if defined(PROFILE_JAVA)
+#if defined(GP_OS_android)
 # include "FennecJNINatives.h"
 # include "FennecJNIWrappers.h"
 #endif
 
 #if defined(MOZ_PROFILING) && \
     (defined(GP_OS_windows) || defined(GP_OS_darwin))
+# define HAVE_NATIVE_UNWIND
 # define USE_NS_STACKWALK
 #endif
 
 // This should also work on ARM Linux, but not tested there yet.
-#if defined(GP_arm_android)
+#if defined(GP_PLAT_arm_android)
+# define HAVE_NATIVE_UNWIND
 # define USE_EHABI_STACKWALK
 # include "EHABIStackWalk.h"
 #endif
 
 #if defined(GP_PLAT_amd64_linux) || defined(GP_PLAT_x86_linux)
+# define HAVE_NATIVE_UNWIND
 # define USE_LUL_STACKWALK
 # include "lul/LulMain.h"
 # include "lul/platform-linux-lul.h"
@@ -74,15 +77,19 @@
 #endif
 
 #if defined(GP_OS_windows)
-typedef CONTEXT tickcontext_t;
+typedef CONTEXT tick_context_t;
+#elif defined(GP_OS_darwin)
+typedef void tick_context_t;   // this type isn't used meaningfully on Mac
 #elif defined(GP_OS_linux) || defined(GP_OS_android)
 #include <ucontext.h>
-typedef ucontext_t tickcontext_t;
+typedef ucontext_t tick_context_t;
 #endif
 
 using namespace mozilla;
 
-#if defined(PROFILE_JAVA)
+mozilla::LazyLogModule gProfilerLog("prof");
+
+#if defined(GP_OS_android)
 class GeckoJavaSampler : public mozilla::java::GeckoJavaSampler::Natives<GeckoJavaSampler>
 {
 private:
@@ -98,248 +105,448 @@ public:
 };
 #endif
 
-class SamplerThread;
+class PSMutex : public mozilla::StaticMutex {};
 
-// Per-thread state.
-MOZ_THREAD_LOCAL(PseudoStack *) tlsPseudoStack;
+typedef mozilla::BaseAutoLock<PSMutex> PSAutoLock;
 
-// This class contains most of the profiler's global state. gPS is the single
-// instance. Most profile operations can't do anything useful when gPS is not
-// instantiated, so we release-assert its non-nullness in all such operations.
+// Only functions that take a PSLockRef arg can access CorePS's and ActivePS's
+// fields.
+typedef const PSAutoLock& PSLockRef;
+
+#define PS_GET(type_, name_) \
+  static type_ name_(PSLockRef) { return sInstance->m##name_; } \
+
+#define PS_GET_AND_SET(type_, name_) \
+  PS_GET(type_, name_) \
+  static void Set##name_(PSLockRef, type_ a##name_) \
+    { sInstance->m##name_ = a##name_; }
+
+// All functions in this file can run on multiple threads unless they have an
+// NS_IsMainThread() assertion.
+
+// This class contains the profiler's core global state, i.e. that which is
+// valid even when the profiler is not active. Most profile operations can't do
+// anything useful when this class is not instantiated, so we release-assert
+// its non-nullness in all such operations.
 //
-// Accesses to gPS are guarded by gPSMutex. Every getter and setter takes a
-// PS::AutoLock reference as an argument as proof that the gPSMutex is
-// currently locked. This makes it clear when gPSMutex is locked and helps
-// avoid accidental unlocked accesses to global state. There are ways to
-// circumvent this mechanism, but please don't do so without *very* good reason
-// and a detailed explanation.
+// Accesses to CorePS are guarded by gPSMutex. Every getter and setter takes a
+// PSAutoLock reference as an argument as proof that the gPSMutex is currently
+// locked. This makes it clear when gPSMutex is locked and helps avoid
+// accidental unlocked accesses to global state. There are ways to circumvent
+// this mechanism, but please don't do so without *very* good reason and a
+// detailed explanation.
 //
-// Other from the lock protection, this class is essentially a thin wrapper and
-// contains very little "smarts" itself.
+// The exception to this rule is each thread's RacyThreadInfo object, which is
+// accessible without locking via TLSInfo::RacyThreadInfo().
 //
-class ProfilerState
+class CorePS
 {
-public:
-  // Shorter names for local use.
-  typedef ProfilerStateMutex Mutex;
-  typedef mozilla::BaseAutoLock<Mutex> AutoLock;
-
-  // Only functions that take a LockRef arg can modify this class's fields.
-  typedef const AutoLock& LockRef;
-
-  typedef std::vector<ThreadInfo*> ThreadVector;
-
-  ProfilerState()
-    : mEnvVarEntries(0)
-    , mEntries(0)
-    , mEnvVarInterval(0)
-    , mInterval(0)
-    , mFeatureDisplayListDump(false)
-    , mFeatureGPU(false)
-    , mFeatureJava(false)
-    , mFeatureJS(false)
-    , mFeatureLayersDump(false)
-    , mFeatureLeaf(false)
-    , mFeatureMemory(false)
-    , mFeaturePrivacy(false)
-    , mFeatureRestyle(false)
-    , mFeatureStackWalk(false)
-    , mFeatureTaskTracer(false)
-    , mFeatureThreads(false)
-    , mBuffer(nullptr)
-    , mGatherer(nullptr)
-    , mIsPaused(false)
-#if defined(GP_OS_linux) || defined(GP_OS_android)
-    , mWasPaused(false)
-#endif
-    , mSamplerThread(nullptr)
+private:
+  CorePS()
+    : mProcessStartTime(mozilla::TimeStamp::ProcessCreation())
 #ifdef USE_LUL_STACKWALK
-    , mLUL(nullptr)
+    , mLul(nullptr)
 #endif
-    , mInterposeObserver(nullptr)
-    , mFrameNumber(0)
-    , mLatestRecordedFrameNumber(0)
   {}
 
-  #define GET_AND_SET(type_, name_) \
-    type_ name_(LockRef) const { return m##name_; } \
-    void Set##name_(LockRef, type_ a##name_) { m##name_ = a##name_; }
-
-  GET_AND_SET(TimeStamp, StartTime)
-
-  GET_AND_SET(int, EnvVarEntries)
-  GET_AND_SET(int, Entries)
-
-  GET_AND_SET(int, EnvVarInterval)
-  GET_AND_SET(double, Interval)
-
-  Vector<std::string>& Features(LockRef) { return mFeatures; }
-
-  Vector<std::string>& ThreadNameFilters(LockRef) { return mThreadNameFilters; }
-
-  GET_AND_SET(bool, FeatureDisplayListDump)
-  GET_AND_SET(bool, FeatureGPU)
-  GET_AND_SET(bool, FeatureJava)
-  GET_AND_SET(bool, FeatureJS)
-  GET_AND_SET(bool, FeatureLayersDump)
-  GET_AND_SET(bool, FeatureLeaf)
-  GET_AND_SET(bool, FeatureMemory)
-  GET_AND_SET(bool, FeaturePrivacy)
-  GET_AND_SET(bool, FeatureRestyle)
-  GET_AND_SET(bool, FeatureStackWalk)
-  GET_AND_SET(bool, FeatureTaskTracer)
-  GET_AND_SET(bool, FeatureThreads)
-
-  GET_AND_SET(ProfileBuffer*, Buffer)
-
-  GET_AND_SET(ProfileGatherer*, Gatherer)
-
-  ThreadVector& Threads(LockRef) { return mThreads; }
-
-  static bool IsActive(LockRef) { return sActivityGeneration > 0; }
-  static uint32_t ActivityGeneration(LockRef) { return sActivityGeneration; }
-  static void SetInactive(LockRef) { sActivityGeneration = 0; }
-  static void SetActive(LockRef)
+  ~CorePS()
   {
-    sActivityGeneration = sNextActivityGeneration;
-    // On overflow, reset to 1 instead of 0, because 0 means inactive.
-    sNextActivityGeneration = (sNextActivityGeneration == 0xffffffff)
-                            ? 1
-                            : sNextActivityGeneration + 1;
+    while (mLiveThreads.size() > 0) {
+      delete mLiveThreads.back();
+      mLiveThreads.pop_back();
+    }
+
+    while (mDeadThreads.size() > 0) {
+      delete mDeadThreads.back();
+      mDeadThreads.pop_back();
+    }
+
+#if defined(USE_LUL_STACKWALK)
+    delete mLul;
+#endif
   }
 
-  GET_AND_SET(bool, IsPaused)
+public:
+  typedef std::vector<ThreadInfo*> ThreadVector;
 
-#if defined(GP_OS_linux) || defined(GP_OS_android)
-  GET_AND_SET(bool, WasPaused)
+  static void Create(PSLockRef aLock) { sInstance = new CorePS(); }
+
+  static void Destroy(PSLockRef aLock)
+  {
+    delete sInstance;
+    sInstance = nullptr;
+  }
+
+  // Unlike ActivePS::Exists(), CorePS::Exists() can be called without gPSMutex
+  // being locked. This is because CorePS is instantiated so early on the main
+  // thread that we don't have to worry about it being racy.
+  static bool Exists() { return !!sInstance; }
+
+  static void AddSizeOf(PSLockRef, MallocSizeOf aMallocSizeOf,
+                        size_t& aProfSize, size_t& aLulSize)
+  {
+    aProfSize += aMallocSizeOf(sInstance);
+
+    for (uint32_t i = 0; i < sInstance->mLiveThreads.size(); i++) {
+      aProfSize +=
+        sInstance->mLiveThreads.at(i)->SizeOfIncludingThis(aMallocSizeOf);
+    }
+
+    for (uint32_t i = 0; i < sInstance->mDeadThreads.size(); i++) {
+      aProfSize +=
+        sInstance->mDeadThreads.at(i)->SizeOfIncludingThis(aMallocSizeOf);
+    }
+
+    // Measurement of the following things may be added later if DMD finds it
+    // is worthwhile:
+    // - CorePS::mLiveThreads itself (its elements' children are measured
+    //   above)
+    // - CorePS::mDeadThreads itself (ditto)
+    // - CorePS::mInterposeObserver
+
+#if defined(USE_LUL_STACKWALK)
+    if (sInstance->mLul) {
+      aLulSize += sInstance->mLul->SizeOfIncludingThis(aMallocSizeOf);
+    }
 #endif
+  }
 
-  GET_AND_SET(class SamplerThread*, SamplerThread)
+  PS_GET(TimeStamp, ProcessStartTime)
+
+  PS_GET(ThreadVector&, LiveThreads)
+  PS_GET(ThreadVector&, DeadThreads)
 
 #ifdef USE_LUL_STACKWALK
-  GET_AND_SET(lul::LUL*, LUL)
+  PS_GET_AND_SET(lul::LUL*, Lul)
 #endif
 
-  GET_AND_SET(mozilla::ProfilerIOInterposeObserver*, InterposeObserver)
+private:
+  // The singleton instance
+  static CorePS* sInstance;
 
-  GET_AND_SET(int, FrameNumber)
-  GET_AND_SET(int, LatestRecordedFrameNumber)
+  // The time that the process started.
+  const mozilla::TimeStamp mProcessStartTime;
 
-  #undef GET_AND_SET
+  // Info on all the registered threads, both live and dead. ThreadIds in
+  // mLiveThreads are unique. ThreadIds in mDeadThreads may not be, because
+  // ThreadIds can be reused. IsBeingProfiled() is true for all ThreadInfos in
+  // mDeadThreads because we don't hold on to ThreadInfos for non-profiled dead
+  // threads.
+  ThreadVector mLiveThreads;
+  ThreadVector mDeadThreads;
+
+#ifdef USE_LUL_STACKWALK
+  // LUL's state. Null prior to the first activation, non-null thereafter.
+  lul::LUL* mLul;
+#endif
+};
+
+CorePS* CorePS::sInstance = nullptr;
+
+class SamplerThread;
+
+static SamplerThread*
+NewSamplerThread(PSLockRef aLock, uint32_t aGeneration, double aInterval);
+
+// This class contains the profiler's global state that is valid only when the
+// profiler is active. When not instantiated, the profiler is inactive.
+//
+// Accesses to ActivePS are guarded by gPSMutex, in much the same fashion as
+// CorePS.
+//
+class ActivePS
+{
+private:
+  static uint32_t AdjustFeatures(uint32_t aFeatures, uint32_t aFilterCount)
+  {
+    // Filter out any features unavailable in this platform/configuration.
+    aFeatures &= profiler_get_available_features();
+
+#if defined(GP_OS_android)
+    if (!mozilla::jni::IsFennec()) {
+      aFeatures &= ~ProfilerFeature::Java;
+    }
+#endif
+
+    // Always enable ProfilerFeature::Threads if we have a filter, because
+    // users sometimes ask to filter by a list of threads but forget to
+    // explicitly specify ProfilerFeature::Threads.
+    if (aFilterCount > 0) {
+      aFeatures |= ProfilerFeature::Threads;
+    }
+
+    return aFeatures;
+  }
+
+  ActivePS(PSLockRef aLock, int aEntries, double aInterval,
+           uint32_t aFeatures, const char** aFilters, uint32_t aFilterCount)
+    : mGeneration(sNextGeneration++)
+    , mEntries(aEntries)
+    , mInterval(aInterval)
+    , mFeatures(AdjustFeatures(aFeatures, aFilterCount))
+    , mBuffer(new ProfileBuffer(aEntries))
+      // The new sampler thread doesn't start sampling immediately because the
+      // main loop within Run() is blocked until this function's caller unlocks
+      // gPSMutex.
+    , mSamplerThread(NewSamplerThread(aLock, mGeneration, aInterval))
+    , mInterposeObserver(ProfilerFeature::HasMainThreadIO(aFeatures)
+                         ? new mozilla::ProfilerIOInterposeObserver()
+                         : nullptr)
+#undef HAS_FEATURE
+    , mIsPaused(false)
+#if defined(GP_OS_linux)
+    , mWasPaused(false)
+#endif
+  {
+    // Deep copy aFilters.
+    MOZ_ALWAYS_TRUE(mFilters.resize(aFilterCount));
+    for (uint32_t i = 0; i < aFilterCount; ++i) {
+      mFilters[i] = aFilters[i];
+    }
+
+    if (mInterposeObserver) {
+      // We need to register the observer on the main thread, because we want
+      // to observe IO that happens on the main thread.
+      if (NS_IsMainThread()) {
+        IOInterposer::Register(IOInterposeObserver::OpAll, mInterposeObserver);
+      } else {
+        RefPtr<ProfilerIOInterposeObserver> observer = mInterposeObserver;
+        NS_DispatchToMainThread(NS_NewRunnableFunction([=]() {
+          IOInterposer::Register(IOInterposeObserver::OpAll, observer);
+        }));
+      }
+    }
+  }
+
+  ~ActivePS()
+  {
+    if (mInterposeObserver) {
+      // We need to unregister the observer on the main thread, because that's
+      // where we've registered it.
+      if (NS_IsMainThread()) {
+        IOInterposer::Unregister(IOInterposeObserver::OpAll, mInterposeObserver);
+      } else {
+        RefPtr<ProfilerIOInterposeObserver> observer = mInterposeObserver;
+        NS_DispatchToMainThread(NS_NewRunnableFunction([=]() {
+          IOInterposer::Unregister(IOInterposeObserver::OpAll, observer);
+        }));
+      }
+    }
+  }
+
+  bool ThreadSelected(const char* aThreadName)
+  {
+    MOZ_RELEASE_ASSERT(sInstance);
+
+    if (mFilters.empty()) {
+      return true;
+    }
+
+    std::string name = aThreadName;
+    std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+
+    for (uint32_t i = 0; i < mFilters.length(); ++i) {
+      std::string filter = mFilters[i];
+      std::transform(filter.begin(), filter.end(), filter.begin(), ::tolower);
+
+      // Crude, non UTF-8 compatible, case insensitive substring search
+      if (name.find(filter) != std::string::npos) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+public:
+  static void Create(PSLockRef aLock, int aEntries, double aInterval,
+                     uint32_t aFeatures,
+                     const char** aFilters, uint32_t aFilterCount)
+  {
+    sInstance = new ActivePS(aLock, aEntries, aInterval, aFeatures,
+                             aFilters, aFilterCount);
+  }
+
+  static MOZ_MUST_USE SamplerThread* Destroy(PSLockRef aLock)
+  {
+    auto samplerThread = sInstance->mSamplerThread;
+    delete sInstance;
+    sInstance = nullptr;
+
+    return samplerThread;
+  }
+
+  static bool Exists(PSLockRef) { return !!sInstance; }
+
+  static size_t SizeOf(PSLockRef, MallocSizeOf aMallocSizeOf)
+  {
+    size_t n = aMallocSizeOf(sInstance);
+
+    n += sInstance->mBuffer->SizeOfIncludingThis(aMallocSizeOf);
+
+    return n;
+  }
+
+  static bool ShouldProfileThread(PSLockRef aLock, ThreadInfo* aInfo)
+  {
+    MOZ_RELEASE_ASSERT(sInstance);
+
+    return ((aInfo->IsMainThread() || FeatureThreads(aLock)) &&
+            sInstance->ThreadSelected(aInfo->Name()));
+  }
+
+  PS_GET(uint32_t, Generation)
+
+  PS_GET(int, Entries)
+
+  PS_GET(double, Interval)
+
+  PS_GET(uint32_t, Features)
+
+  #define PS_GET_FEATURE(n_, str_, Name_) \
+    static bool Feature##Name_(PSLockRef) \
+    { \
+      return ProfilerFeature::Has##Name_(sInstance->mFeatures); \
+    }
+
+  PROFILER_FOR_EACH_FEATURE(PS_GET_FEATURE)
+
+  #undef PS_GET_FEATURE
+
+  PS_GET(const Vector<std::string>&, Filters)
+
+  static ProfileBuffer* Buffer(PSLockRef) { return sInstance->mBuffer.get(); }
+
+  PS_GET_AND_SET(bool, IsPaused)
+
+#if defined(GP_OS_linux)
+  PS_GET_AND_SET(bool, WasPaused)
+#endif
 
 private:
-  // When profiler_init() or profiler_start() was most recently called.
-  mozilla::TimeStamp mStartTime;
+  // The singleton instance.
+  static ActivePS* sInstance;
 
-  // The number of entries in mBuffer. mEnvVarEntries comes from an environment
-  // variable and can override the value passed in to profiler_start(). Zeroed
-  // when the profiler is inactive.
-  int mEnvVarEntries;
-  int mEntries;
+  // We need to track activity generations. If we didn't we could have the
+  // following scenario.
+  //
+  // - profiler_stop() locks gPSMutex, de-instantiates ActivePS, unlocks
+  //   gPSMutex, deletes the SamplerThread (which does a join).
+  //
+  // - profiler_start() runs on a different thread, locks gPSMutex,
+  //   re-instantiates ActivePS, unlocks gPSMutex -- all before the join
+  //   completes.
+  //
+  // - SamplerThread::Run() locks gPSMutex, sees that ActivePS is instantiated,
+  //   and continues as if the start/stop pair didn't occur. Also
+  //   profiler_stop() is stuck, unable to finish.
+  //
+  // By checking ActivePS *and* the generation, we can avoid this scenario.
+  // sNextGeneration is used to track the next generation number; it is static
+  // because it must persist across different ActivePS instantiations.
+  const uint32_t mGeneration;
+  static uint32_t sNextGeneration;
 
-  // The interval between samples, measured in milliseconds. mEnvVarInterval
-  // comes from an environment variable and can override the value passed in to
-  // profiler_start(). Zeroed when the profiler is inactive.
-  int mEnvVarInterval;
-  double mInterval;
+  // The number of entries in mBuffer.
+  const int mEntries;
 
-  // The profile features that are enabled. Cleared when the profiler is
-  // inactive.
-  Vector<std::string> mFeatures;
+  // The interval between samples, measured in milliseconds.
+  const double mInterval;
 
-  // Substrings of names of threads we want to profile. Cleared when the
-  // profiler is inactive
-  Vector<std::string> mThreadNameFilters;
+  // The profile features that are enabled.
+  const uint32_t mFeatures;
 
-  // Configuration flags derived from mFeatures. Cleared when the profiler is
-  // inactive.
-  bool mFeatureDisplayListDump;
-  bool mFeatureGPU;
-  bool mFeatureJava;
-  bool mFeatureJS;
-  bool mFeatureLayersDump;
-  bool mFeatureLeaf;
-  bool mFeatureMemory;
-  bool mFeaturePrivacy;
-  bool mFeatureRestyle;
-  bool mFeatureStackWalk;
-  bool mFeatureTaskTracer;
-  bool mFeatureThreads;
+  // Substrings of names of threads we want to profile.
+  Vector<std::string> mFilters;
 
   // The buffer into which all samples are recorded. Always used in conjunction
-  // with mThreads. Null when the profiler is inactive.
-  ProfileBuffer* mBuffer;
+  // with CorePS::m{Live,Dead}Threads.
+  const UniquePtr<ProfileBuffer> mBuffer;
 
-  // A helper class that is used when saving profiles. Null when the profiler
-  // is inactive.
-  RefPtr<mozilla::ProfileGatherer> mGatherer;
+  // The current sampler thread. This class is not responsible for destroying
+  // the SamplerThread object; the Destroy() method returns it so the caller
+  // can destroy it.
+  SamplerThread* const mSamplerThread;
 
-  // All the registered threads.
-  ThreadVector mThreads;
+  // The interposer that records main thread I/O.
+  const RefPtr<mozilla::ProfilerIOInterposeObserver> mInterposeObserver;
 
-  // Is the profiler active? The obvious way to track this is with a bool,
-  // sIsActive, but then we could have the following scenario.
-  //
-  // - profiler_stop() locks gPSMutex, zeroes sIsActive, unlocks gPSMutex,
-  //   deletes the SamplerThread (which does a join).
-  //
-  // - profiler_start() runs on a different thread, locks gPSMutex, sets
-  //   sIsActive, unlocks gPSMutex -- all before the join completes.
-  //
-  // - SamplerThread::Run() locks gPSMutex, sees that sIsActive is set, and
-  //   continues as if the start/stop pair didn't occur. Also profiler_stop()
-  //   is stuck, unable to finish.
-  //
-  // Instead, we use an integer, sActivityGeneration; zero means inactive,
-  // non-zero means active. Furthermore, each time the profiler is activated
-  // the value increases by 1 (as tracked by sNextActivityGeneration). This
-  // allows SamplerThread::Run() to distinguish the current activation from any
-  // subsequent activations.
-  //
-  // These variables are static because they can be referred to by
-  // SamplerThread::Run() even after gPS has been destroyed by
-  // profiler_shutdown().
-  static uint32_t sActivityGeneration;
-  static uint32_t sNextActivityGeneration;
-
-  // Is the profiler paused? False when the profiler is inactive.
+  // Is the profiler paused?
   bool mIsPaused;
 
-#if defined(GP_OS_linux) || defined(GP_OS_android)
+#if defined(GP_OS_linux)
   // Used to record whether the profiler was paused just before forking. False
   // at all times except just before/after forking.
   bool mWasPaused;
 #endif
-
-  // The current sampler thread. Null when the profiler is inactive.
-  class SamplerThread* mSamplerThread;
-
-#ifdef USE_LUL_STACKWALK
-  // LUL's state. Null prior to the first activation, non-null thereafter.
-  lul::LUL* mLUL;
-#endif
-
-  // The interposer that records main thread I/O. Null when the profiler is
-  // inactive.
-  mozilla::ProfilerIOInterposeObserver* mInterposeObserver;
-
-  // The current frame number and the most recent frame number recorded in a
-  // sample.
-  int mFrameNumber;
-  int mLatestRecordedFrameNumber;
 };
 
-// A shorter name for use within this compilation unit.
-typedef ProfilerState PS;
+ActivePS* ActivePS::sInstance = nullptr;
+uint32_t ActivePS::sNextGeneration = 0;
 
-uint32_t PS::sActivityGeneration = 0;
-uint32_t PS::sNextActivityGeneration = 1;
+#undef PS_GET
+#undef PS_GET_AND_SET
 
-// The profiler state. Set by profiler_init(), cleared by profiler_shutdown().
-PS* gPS = nullptr;
+// The mutex that guards accesses to CorePS and ActivePS.
+static PSMutex gPSMutex;
 
-// The mutex that guards accesses to gPS.
-static PS::Mutex gPSMutex;
+// Each live thread has a ThreadInfo, and we store a reference to it in TLS.
+// This class encapsulates that TLS.
+class TLSInfo
+{
+public:
+  static bool Init(PSLockRef)
+  {
+    bool ok1 = sThreadInfo.init();
+    bool ok2 = sPseudoStack.init();
+    return ok1 && ok2;
+  }
+
+  // Get the entire ThreadInfo. Accesses are guarded by gPSMutex.
+  static ThreadInfo* Info(PSLockRef) { return sThreadInfo.get(); }
+
+  // Get only the RacyThreadInfo. Accesses are not guarded by gPSMutex.
+  static RacyThreadInfo* RacyInfo()
+  {
+    ThreadInfo* info = sThreadInfo.get();
+    return info ? info->RacyInfo().get() : nullptr;
+  }
+
+  // Get only the PseudoStack. Accesses are not guarded by gPSMutex. RacyInfo()
+  // can also be used to get the PseudoStack, but that is marginally slower
+  // because it requires an extra pointer indirection.
+  static PseudoStack* Stack() { return sPseudoStack.get(); }
+
+  static void SetInfo(PSLockRef, ThreadInfo* aInfo)
+  {
+    sThreadInfo.set(aInfo);
+    sPseudoStack.set(aInfo ? aInfo->RacyInfo().get() : nullptr);  // an upcast
+  }
+
+private:
+  // This is a non-owning reference to the ThreadInfo; CorePS::mLiveThreads is
+  // the owning reference. On thread destruction, this reference is cleared and
+  // the ThreadInfo is destroyed or transferred to CorePS::mDeadThreads.
+  static MOZ_THREAD_LOCAL(ThreadInfo*) sThreadInfo;
+};
+
+MOZ_THREAD_LOCAL(ThreadInfo*) TLSInfo::sThreadInfo;
+
+// Although you can access a thread's PseudoStack via TLSInfo::sThreadInfo, we
+// also have a second TLS pointer directly to the PseudoStack. Here's why.
+//
+// - We need to be able to push to and pop from the PseudoStack in
+//   profiler_call_{enter,exit}.
+//
+// - Those two functions are hot and must be defined in GeckoProfiler.h so they
+//   can be inlined.
+//
+// - We don't want to expose TLSInfo (and ThreadInfo) in GeckoProfiler.h.
+//
+// This second pointer isn't ideal, but does provide a way to satisfy those
+// constraints. TLSInfo manages it, except for the uses in
+// profiler_call_{enter,exit}.
+MOZ_THREAD_LOCAL(PseudoStack*) sPseudoStack;
 
 // The name of the main thread.
 static const char* const kMainThreadName = "GeckoMain";
@@ -360,34 +567,97 @@ CanNotifyObservers()
 ////////////////////////////////////////////////////////////////////////
 // BEGIN tick/unwinding code
 
-// TickSample captures the information collected for each sample.
+// TickSample contains all the information needed by Tick(). Some of it is
+// pointers to long-lived things, and some of it is sampled just before the
+// call to Tick().
 class TickSample {
 public:
-  TickSample()
-    : pc(NULL)
-    , sp(NULL)
-    , fp(NULL)
-    , lr(NULL)
-    , context(NULL)
-    , isSamplingCurrentThread(false)
-    , threadInfo(nullptr)
-    , rssMemory(0)
-    , ussMemory(0)
+  // This constructor is for periodic samples, i.e. those performed in response
+  // to a timer firing. Periodic samples are performed off-thread, i.e. the
+  // SamplerThread samples the thread in question.
+  TickSample(ThreadInfo* aThreadInfo, int64_t aRSSMemory, int64_t aUSSMemory)
+    : mIsSynchronous(false)
+    , mTimeStamp(mozilla::TimeStamp::Now())
+    , mThreadId(aThreadInfo->ThreadId())
+    , mRacyInfo(aThreadInfo->RacyInfo())
+    , mJSContext(aThreadInfo->mContext)
+    , mStackTop(aThreadInfo->StackTop())
+    , mLastSample(&aThreadInfo->LastSample())
+    , mPlatformData(aThreadInfo->GetPlatformData())
+    , mResponsiveness(aThreadInfo->GetThreadResponsiveness())
+    , mRSSMemory(aRSSMemory)    // may be zero
+    , mUSSMemory(aUSSMemory)    // may be zero
+#if !defined(GP_OS_darwin)
+    , mContext(nullptr)
+#endif
+    , mPC(nullptr)
+    , mSP(nullptr)
+    , mFP(nullptr)
+    , mLR(nullptr)
   {}
 
-  void PopulateContext(void* aContext);
+  // This constructor is for synchronous samples, i.e. those performed in
+  // response to an explicit sampling request via the API. Synchronous samples
+  // are performed on-thread, i.e. the thread samples itself.
+  TickSample(NotNull<RacyThreadInfo*> aRacyInfo, JSContext* aJSContext,
+             PlatformData* aPlatformData)
+    : mIsSynchronous(true)
+    , mTimeStamp(mozilla::TimeStamp::Now())
+    , mThreadId(Thread::GetCurrentId())
+    , mRacyInfo(aRacyInfo)
+    , mJSContext(aJSContext)
+    , mStackTop(nullptr)
+    , mLastSample(nullptr)
+    , mPlatformData(aPlatformData)
+    , mResponsiveness(nullptr)
+    , mRSSMemory(0)
+    , mUSSMemory(0)
+#if !defined(GP_OS_darwin)
+    , mContext(nullptr)
+#endif
+    , mPC(nullptr)
+    , mSP(nullptr)
+    , mFP(nullptr)
+    , mLR(nullptr)
+  {}
 
-  Address pc;  // Instruction pointer.
-  Address sp;  // Stack pointer.
-  Address fp;  // Frame pointer.
-  Address lr;  // ARM link register
-  void* context;   // The context from the signal handler, if available. On
-                   // Win32 this may contain the windows thread context.
-  bool isSamplingCurrentThread;
-  ThreadInfo* threadInfo;
-  mozilla::TimeStamp timestamp;
-  int64_t rssMemory;
-  int64_t ussMemory;
+  // Fills in mContext, mPC, mSP, mFP, and mLR for a synchronous sample.
+  void PopulateContext(tick_context_t* aContext);
+
+  // False for periodic samples, true for synchronous samples.
+  const bool mIsSynchronous;
+
+  const mozilla::TimeStamp mTimeStamp;
+
+  const int mThreadId;
+
+  const NotNull<RacyThreadInfo*> mRacyInfo;
+
+  JSContext* const mJSContext;
+
+  void* const mStackTop;
+
+  ProfileBuffer::LastSample* const mLastSample;   // may be null
+
+  PlatformData* const mPlatformData;
+
+  ThreadResponsiveness* const mResponsiveness;    // may be null
+
+  const int64_t mRSSMemory;                       // may be zero
+  const int64_t mUSSMemory;                       // may be zero
+
+  // The remaining fields are filled in, after construction, by
+  // SamplerThread::SuspendAndSampleAndResume() for periodic samples, and
+  // PopulateContext() for synchronous samples. They are filled in separately
+  // from the other fields in this class because the code that fills them in is
+  // platform-specific.
+#if !defined(GP_OS_darwin)
+  void* mContext; // The context from the signal handler.
+#endif
+  Address mPC;    // Instruction pointer.
+  Address mSP;    // Stack pointer.
+  Address mFP;    // Frame pointer.
+  Address mLR;    // ARM link register.
 };
 
 static void
@@ -411,9 +681,12 @@ AddDynamicCodeLocationTag(ProfileBuffer* aBuffer, const char* aStr)
   }
 }
 
+static const int SAMPLER_MAX_STRING_LENGTH = 512;
+
 static void
-AddPseudoEntry(ProfileBuffer* aBuffer, volatile js::ProfileEntry& entry,
-               PseudoStack* stack, void* lastpc)
+AddPseudoEntry(PSLockRef aLock, ProfileBuffer* aBuffer,
+               volatile js::ProfileEntry& entry,
+               NotNull<RacyThreadInfo*> aRacyInfo)
 {
   // Pseudo-frames with the BEGIN_PSEUDO_JS flag are just annotations and
   // should not be recorded in the profile.
@@ -426,8 +699,27 @@ AddPseudoEntry(ProfileBuffer* aBuffer, volatile js::ProfileEntry& entry,
   // First entry has kind CodeLocation. Check for magic pointer bit 1 to
   // indicate copy.
   const char* sampleLabel = entry.label();
+  bool includeDynamicString = !ActivePS::FeaturePrivacy(aLock);
+  const char* dynamicString =
+    includeDynamicString ? entry.getDynamicString() : nullptr;
+  char combinedStringBuffer[SAMPLER_MAX_STRING_LENGTH];
 
-  if (entry.isCopyLabel()) {
+  if (entry.isCopyLabel() || dynamicString) {
+    if (dynamicString) {
+      // Create a string that is sampleLabel + ' ' + annotationString.
+      // Avoid sprintf because it can take a lock on Windows, and this
+      // code runs during the profiler's "critical section" as defined
+      // in SamplerThread::SuspendAndSampleAndResumeThread.
+      size_t labelLength = strlen(sampleLabel);
+      size_t dynamicLength = strlen(dynamicString);
+      if (labelLength + 1 + dynamicLength < ArrayLength(combinedStringBuffer)) {
+        PodCopy(combinedStringBuffer, sampleLabel, labelLength);
+        combinedStringBuffer[labelLength] = ' ';
+        PodCopy(&combinedStringBuffer[labelLength + 1], dynamicString, dynamicLength);
+        combinedStringBuffer[labelLength + 1 + dynamicLength] = '\0';
+        sampleLabel = combinedStringBuffer;
+      }
+    }
     // Store the string using 1 or more EmbeddedString tags.
     // That will happen to the preceding tag.
     AddDynamicCodeLocationTag(aBuffer, sampleLabel);
@@ -436,16 +728,8 @@ AddPseudoEntry(ProfileBuffer* aBuffer, volatile js::ProfileEntry& entry,
       if (script) {
         if (!entry.pc()) {
           // The JIT only allows the top-most entry to have a nullptr pc.
-          MOZ_ASSERT(&entry == &stack->mStack[stack->stackSize() - 1]);
-
-          // If stack-walking was disabled, then that's just unfortunate.
-          if (lastpc) {
-            jsbytecode* jspc = js::ProfilingGetPC(stack->mContext, script,
-                                                  lastpc);
-            if (jspc) {
-              lineno = JS_PCToLineNumber(script, jspc);
-            }
-          }
+          MOZ_ASSERT(&entry ==
+                     &aRacyInfo->mStack[aRacyInfo->stackSize() - 1]);
         } else {
           lineno = JS_PCToLineNumber(script, entry.pc());
         }
@@ -502,12 +786,13 @@ struct AutoWalkJSStack
 };
 
 static void
-MergeStacksIntoProfile(ProfileBuffer* aBuffer, TickSample* aSample,
-                       NativeStack& aNativeStack)
+MergeStacksIntoProfile(PSLockRef aLock, ProfileBuffer* aBuffer,
+                       const TickSample& aSample, NativeStack& aNativeStack)
 {
-  NotNull<PseudoStack*> pseudoStack = aSample->threadInfo->Stack();
-  volatile js::ProfileEntry* pseudoFrames = pseudoStack->mStack;
-  uint32_t pseudoCount = pseudoStack->stackSize();
+  NotNull<RacyThreadInfo*> racyInfo = aSample.mRacyInfo;
+  volatile js::ProfileEntry* pseudoFrames = racyInfo->mStack;
+  uint32_t pseudoCount = racyInfo->stackSize();
+  JSContext* context = aSample.mJSContext;
 
   // Make a copy of the JS stack into a JSFrame array. This is necessary since,
   // like the native stack, the JS stack is iterated youngest-to-oldest and we
@@ -518,31 +803,29 @@ MergeStacksIntoProfile(ProfileBuffer* aBuffer, TickSample* aSample,
   // sampled JIT entries inside the JS engine. See note below concerning 'J'
   // entries.
   uint32_t startBufferGen;
-  startBufferGen = aSample->isSamplingCurrentThread
+  startBufferGen = aSample.mIsSynchronous
                  ? UINT32_MAX
                  : aBuffer->mGeneration;
   uint32_t jsCount = 0;
   JS::ProfilingFrameIterator::Frame jsFrames[1000];
 
   // Only walk jit stack if profiling frame iterator is turned on.
-  if (pseudoStack->mContext &&
-      JS::IsProfilingEnabledForContext(pseudoStack->mContext)) {
+  if (context && JS::IsProfilingEnabledForContext(context)) {
     AutoWalkJSStack autoWalkJSStack;
     const uint32_t maxFrames = mozilla::ArrayLength(jsFrames);
 
-    if (aSample && autoWalkJSStack.walkAllowed) {
+    if (autoWalkJSStack.walkAllowed) {
       JS::ProfilingFrameIterator::RegisterState registerState;
-      registerState.pc = aSample->pc;
-      registerState.sp = aSample->sp;
-      registerState.lr = aSample->lr;
-      registerState.fp = aSample->fp;
+      registerState.pc = aSample.mPC;
+      registerState.sp = aSample.mSP;
+      registerState.lr = aSample.mLR;
+      registerState.fp = aSample.mFP;
 
-      JS::ProfilingFrameIterator jsIter(pseudoStack->mContext,
-                                        registerState,
+      JS::ProfilingFrameIterator jsIter(context, registerState,
                                         startBufferGen);
       for (; jsCount < maxFrames && !jsIter.done(); ++jsIter) {
         // See note below regarding 'J' entries.
-        if (aSample->isSamplingCurrentThread || jsIter.isWasm()) {
+        if (aSample.mIsSynchronous || jsIter.isWasm()) {
           uint32_t extracted =
             jsIter.extractStack(jsFrames, jsCount, maxFrames);
           jsCount += extracted;
@@ -634,7 +917,7 @@ MergeStacksIntoProfile(ProfileBuffer* aBuffer, TickSample* aSample,
     if (pseudoStackAddr > jsStackAddr && pseudoStackAddr > nativeStackAddr) {
       MOZ_ASSERT(pseudoIndex < pseudoCount);
       volatile js::ProfileEntry& pseudoFrame = pseudoFrames[pseudoIndex];
-      AddPseudoEntry(aBuffer, pseudoFrame, pseudoStack, nullptr);
+      AddPseudoEntry(aLock, aBuffer, pseudoFrame, racyInfo);
       pseudoIndex++;
       continue;
     }
@@ -657,7 +940,7 @@ MergeStacksIntoProfile(ProfileBuffer* aBuffer, TickSample* aSample,
       // JIT code. This means that if we inserted such OptInfoAddr entries into
       // the buffer, nsRefreshDriver would now be holding on to a backtrace
       // with stale JIT code return addresses.
-      if (aSample->isSamplingCurrentThread ||
+      if (aSample.mIsSynchronous ||
           jsFrame.kind == JS::ProfilingFrameIterator::Frame_Wasm) {
         AddDynamicCodeLocationTag(aBuffer, jsFrame.label);
       } else {
@@ -685,13 +968,12 @@ MergeStacksIntoProfile(ProfileBuffer* aBuffer, TickSample* aSample,
 
   // Update the JS context with the current profile sample buffer generation.
   //
-  // Do not do this for synchronous sampling, which create their own
-  // ProfileBuffers.
-  if (!aSample->isSamplingCurrentThread && pseudoStack->mContext) {
+  // Do not do this for synchronous samples, which use their own
+  // ProfileBuffers instead of the global one in CorePS.
+  if (!aSample.mIsSynchronous && context) {
     MOZ_ASSERT(aBuffer->mGeneration >= startBufferGen);
     uint32_t lapCount = aBuffer->mGeneration - startBufferGen;
-    JS::UpdateJSContextProfilerSampleBufferGen(pseudoStack->mContext,
-                                               aBuffer->mGeneration,
+    JS::UpdateJSContextProfilerSampleBufferGen(context, aBuffer->mGeneration,
                                                lapCount);
   }
 }
@@ -712,8 +994,8 @@ StackWalkCallback(uint32_t aFrameNumber, void* aPC, void* aSP, void* aClosure)
 }
 
 static void
-DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
-                  TickSample* aSample)
+DoNativeBacktrace(PSLockRef aLock, ProfileBuffer* aBuffer,
+                  const TickSample& aSample)
 {
   void* pc_array[1000];
   void* sp_array[1000];
@@ -728,34 +1010,34 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
   // the FramePointerStackWalk() and MozStackWalk() calls below will use 1..N.
   // This is a bit weird but it doesn't matter because StackWalkCallback()
   // doesn't use the frame number argument.
-  StackWalkCallback(/* frameNum */ 0, aSample->pc, aSample->sp, &nativeStack);
+  StackWalkCallback(/* frameNum */ 0, aSample.mPC, aSample.mSP, &nativeStack);
 
   uint32_t maxFrames = uint32_t(nativeStack.size - nativeStack.count);
 
 #if defined(GP_OS_darwin) || (defined(GP_PLAT_x86_windows))
-  void* stackEnd = aSample->threadInfo->StackTop();
-  if (aSample->fp >= aSample->sp && aSample->fp <= stackEnd) {
+  void* stackEnd = aSample.mStackTop;
+  if (aSample.mFP >= aSample.mSP && aSample.mFP <= stackEnd) {
     FramePointerStackWalk(StackWalkCallback, /* skipFrames */ 0, maxFrames,
-                          &nativeStack, reinterpret_cast<void**>(aSample->fp),
+                          &nativeStack, reinterpret_cast<void**>(aSample.mFP),
                           stackEnd);
   }
 #else
   // Win64 always omits frame pointers so for it we use the slower
   // MozStackWalk().
-  uintptr_t thread = GetThreadHandle(aSample->threadInfo->GetPlatformData());
+  uintptr_t thread = GetThreadHandle(aSample.mPlatformData);
   MOZ_ASSERT(thread);
   MozStackWalk(StackWalkCallback, /* skipFrames */ 0, maxFrames, &nativeStack,
                thread, /* platformData */ nullptr);
 #endif
 
-  MergeStacksIntoProfile(aBuffer, aSample, nativeStack);
+  MergeStacksIntoProfile(aLock, aBuffer, aSample, nativeStack);
 }
 #endif
 
 #ifdef USE_EHABI_STACKWALK
 static void
-DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
-                  TickSample* aSample)
+DoNativeBacktrace(PSLockRef aLock, ProfileBuffer* aBuffer,
+                  const TickSample& aSample)
 {
   void* pc_array[1000];
   void* sp_array[1000];
@@ -767,20 +1049,18 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
   };
 
   const mcontext_t* mcontext =
-    &reinterpret_cast<ucontext_t*>(aSample->context)->uc_mcontext;
+    &reinterpret_cast<ucontext_t*>(aSample.mContext)->uc_mcontext;
   mcontext_t savedContext;
-  NotNull<PseudoStack*> pseudoStack = aInfo.Stack();
-
-  nativeStack.count = 0;
+  NotNull<RacyThreadInfo*> racyInfo = aSample.mRacyInfo;
 
   // The pseudostack contains an "EnterJIT" frame whenever we enter
   // JIT code with profiling enabled; the stack pointer value points
   // the saved registers.  We use this to unwind resume unwinding
   // after encounting JIT code.
-  for (uint32_t i = pseudoStack->stackSize(); i > 0; --i) {
+  for (uint32_t i = racyInfo->stackSize(); i > 0; --i) {
     // The pseudostack grows towards higher indices, so we iterate
     // backwards (from callee to caller).
-    volatile js::ProfileEntry& entry = pseudoStack->mStack[i - 1];
+    volatile js::ProfileEntry& entry = racyInfo->mStack[i - 1];
     if (!entry.isJs() && strcmp(entry.label(), "EnterJIT") == 0) {
       // Found JIT entry frame.  Unwind up to that point (i.e., force
       // the stack walk to stop before the block of saved registers;
@@ -815,22 +1095,41 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
   // Now unwind whatever's left (starting from either the last EnterJIT frame
   // or, if no EnterJIT was found, the original registers).
   nativeStack.count += EHABIStackWalk(*mcontext,
-                                      aInfo.StackTop(),
+                                      aSample.mStackTop,
                                       sp_array + nativeStack.count,
                                       pc_array + nativeStack.count,
                                       nativeStack.size - nativeStack.count);
 
-  MergeStacksIntoProfile(aInfo, aSample, nativeStack);
+  MergeStacksIntoProfile(aLock, aBuffer, aSample, nativeStack);
 }
 #endif
 
 #ifdef USE_LUL_STACKWALK
+
+// See the comment at the callsite for why this function is necessary.
+#if defined(MOZ_HAVE_ASAN_BLACKLIST)
+MOZ_ASAN_BLACKLIST static void
+ASAN_memcpy(void* aDst, const void* aSrc, size_t aLen)
+{
+  // The obvious thing to do here is call memcpy(). However, although
+  // ASAN_memcpy() is not instrumented by ASAN, memcpy() still is, and the
+  // false positive still manifests! So we must implement memcpy() ourselves
+  // within this function.
+  char* dst = static_cast<char*>(aDst);
+  const char* src = static_cast<const char*>(aSrc);
+
+  for (size_t i = 0; i < aLen; i++) {
+    dst[i] = src[i];
+  }
+}
+#endif
+
 static void
-DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
-                  TickSample* aSample)
+DoNativeBacktrace(PSLockRef aLock, ProfileBuffer* aBuffer,
+                  const TickSample& aSample)
 {
   const mcontext_t* mc =
-    &reinterpret_cast<ucontext_t*>(aSample->context)->uc_mcontext;
+    &reinterpret_cast<ucontext_t*>(aSample.mContext)->uc_mcontext;
 
   lul::UnwindRegs startRegs;
   memset(&startRegs, 0, sizeof(startRegs));
@@ -859,6 +1158,32 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
   // assumes that the TaggedUWord holding the stack pointer value is valid, but
   // it should be, since it was constructed that way in the code just above.
 
+  // We could construct |stackImg| so that LUL reads directly from the stack in
+  // question, rather than from a copy of it.  That would reduce overhead and
+  // space use a bit.  However, it gives a problem with dynamic analysis tools
+  // (ASan, TSan, Valgrind) which is that such tools will report invalid or
+  // racing memory accesses, and such accesses will be reported deep inside LUL.
+  // By taking a copy here, we can either sanitise the copy (for Valgrind) or
+  // copy it using an unchecked memcpy (for ASan, TSan).  That way we don't have
+  // to try and suppress errors inside LUL.
+  //
+  // N_STACK_BYTES is set to 160KB.  This is big enough to hold all stacks
+  // observed in some minutes of testing, whilst keeping the size of this
+  // function (DoNativeBacktrace)'s frame reasonable.  Most stacks observed in
+  // practice are small, 4KB or less, and so the copy costs are insignificant
+  // compared to other profiler overhead.
+  //
+  // |stackImg| is allocated on this (the sampling thread's) stack.  That
+  // implies that the frame for this function is at least N_STACK_BYTES large.
+  // In general it would be considered unacceptable to have such a large frame
+  // on a stack, but it only exists for the unwinder thread, and so is not
+  // expected to be a problem.  Allocating it on the heap is troublesome because
+  // this function runs whilst the sampled thread is suspended, so any heap
+  // allocation risks deadlock.  Allocating it as a global variable is not
+  // thread safe, which would be a problem if we ever allow multiple sampler
+  // threads.  Hence allocating it on the stack seems to be the least-worst
+  // option.
+
   lul::StackImage stackImg;
 
   {
@@ -874,7 +1199,7 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
 #else
 #   error "Unknown plat"
 #endif
-    uintptr_t end = reinterpret_cast<uintptr_t>(aSample->threadInfo->StackTop());
+    uintptr_t end = reinterpret_cast<uintptr_t>(aSample.mStackTop);
     uintptr_t ws  = sizeof(void*);
     start &= ~(ws-1);
     end   &= ~(ws-1);
@@ -888,7 +1213,20 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
     stackImg.mLen       = nToCopy;
     stackImg.mStartAvma = start;
     if (nToCopy > 0) {
+      // If this is a vanilla memcpy(), ASAN makes the following complaint:
+      //
+      //   ERROR: AddressSanitizer: stack-buffer-underflow ...
+      //   ...
+      //   HINT: this may be a false positive if your program uses some custom
+      //   stack unwind mechanism or swapcontext
+      //
+      // This code is very much a custom stack unwind mechanism! So we use an
+      // alternative memcpy() implementation that is ignored by ASAN.
+#if defined(MOZ_HAVE_ASAN_BLACKLIST)
+      ASAN_memcpy(&stackImg.mContents[0], (void*)start, nToCopy);
+#else
       memcpy(&stackImg.mContents[0], (void*)start, nToCopy);
+#endif
       (void)VALGRIND_MAKE_MEM_DEFINED(&stackImg.mContents[0], nToCopy);
     }
   }
@@ -904,10 +1242,10 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
   uintptr_t frameSPs[MAX_NATIVE_FRAMES];
   size_t framesAvail = mozilla::ArrayLength(framePCs);
   size_t framesUsed  = 0;
-  size_t scannedFramesAcquired = 0;
-  lul::LUL* lul = gPS->LUL(aLock);
+  size_t scannedFramesAcquired = 0, framePointerFramesAcquired = 0;
+  lul::LUL* lul = CorePS::Lul(aLock);
   lul->Unwind(&framePCs[0], &frameSPs[0],
-              &framesUsed, &scannedFramesAcquired,
+              &framesUsed, &framePointerFramesAcquired, &scannedFramesAcquired,
               framesAvail, scannedFramesAllowed,
               &startRegs, &stackImg);
 
@@ -915,62 +1253,59 @@ DoNativeBacktrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
     reinterpret_cast<void**>(framePCs),
     reinterpret_cast<void**>(frameSPs),
     mozilla::ArrayLength(framePCs),
-    0
+    framesUsed
   };
 
-  nativeStack.count = framesUsed;
-
-  MergeStacksIntoProfile(aBuffer, aSample, nativeStack);
+  MergeStacksIntoProfile(aLock, aBuffer, aSample, nativeStack);
 
   // Update stats in the LUL stats object.  Unfortunately this requires
   // three global memory operations.
   lul->mStats.mContext += 1;
-  lul->mStats.mCFI     += framesUsed - 1 - scannedFramesAcquired;
+  lul->mStats.mCFI     += framesUsed - 1 - framePointerFramesAcquired -
+                                           scannedFramesAcquired;
+  lul->mStats.mFP      += framePointerFramesAcquired;
   lul->mStats.mScanned += scannedFramesAcquired;
 }
+
 #endif
 
 static void
-DoSampleStackTrace(PS::LockRef aLock, ProfileBuffer* aBuffer,
-                   TickSample* aSample)
+DoSampleStackTrace(PSLockRef aLock, ProfileBuffer* aBuffer,
+                   const TickSample& aSample)
 {
   NativeStack nativeStack = { nullptr, nullptr, 0, 0 };
-  MergeStacksIntoProfile(aBuffer, aSample, nativeStack);
+  MergeStacksIntoProfile(aLock, aBuffer, aSample, nativeStack);
 
-  if (aSample && gPS->FeatureLeaf(aLock)) {
-    aBuffer->addTag(ProfileBufferEntry::NativeLeafAddr((void*)aSample->pc));
+  if (ActivePS::FeatureLeaf(aLock)) {
+    aBuffer->addTag(ProfileBufferEntry::NativeLeafAddr((void*)aSample.mPC));
   }
 }
 
 // This function is called for each sampling period with the current program
 // counter. It is called within a signal and so must be re-entrant.
 static void
-Tick(PS::LockRef aLock, ProfileBuffer* aBuffer, TickSample* aSample)
+Tick(PSLockRef aLock, ProfileBuffer* aBuffer, const TickSample& aSample)
 {
-  ThreadInfo& threadInfo = *aSample->threadInfo;
+  aBuffer->addTagThreadId(aSample.mThreadId, aSample.mLastSample);
 
-  aBuffer->addTag(ProfileBufferEntry::ThreadId(threadInfo.ThreadId()));
-
-  mozilla::TimeDuration delta = aSample->timestamp - gPS->StartTime(aLock);
+  mozilla::TimeDuration delta =
+    aSample.mTimeStamp - CorePS::ProcessStartTime(aLock);
   aBuffer->addTag(ProfileBufferEntry::Time(delta.ToMilliseconds()));
 
-  NotNull<PseudoStack*> stack = threadInfo.Stack();
-
-#if defined(USE_NS_STACKWALK) || defined(USE_EHABI_STACKWALK) || \
-    defined(USE_LUL_STACKWALK)
-  if (gPS->FeatureStackWalk(aLock)) {
+#if defined(HAVE_NATIVE_UNWIND)
+  if (ActivePS::FeatureStackWalk(aLock)) {
     DoNativeBacktrace(aLock, aBuffer, aSample);
-  } else {
+  } else
+#endif
+  {
     DoSampleStackTrace(aLock, aBuffer, aSample);
   }
-#else
-  DoSampleStackTrace(aLock, aBuffer, aSample);
-#endif
 
-  // Don't process the PeudoStack's markers if we're synchronously sampling the
-  // current thread.
-  if (!aSample->isSamplingCurrentThread) {
-    ProfilerMarkerLinkedList* pendingMarkersList = stack->getPendingMarkers();
+  // Don't process the PseudoStack's markers if we're synchronously sampling
+  // the current thread.
+  if (!aSample.mIsSynchronous) {
+    ProfilerMarkerLinkedList* pendingMarkersList =
+      aSample.mRacyInfo->GetPendingMarkers();
     while (pendingMarkersList && pendingMarkersList->peek()) {
       ProfilerMarker* marker = pendingMarkersList->popHead();
       aBuffer->addStoredMarker(marker);
@@ -978,29 +1313,22 @@ Tick(PS::LockRef aLock, ProfileBuffer* aBuffer, TickSample* aSample)
     }
   }
 
-  if (threadInfo.GetThreadResponsiveness()->HasData()) {
+  if (aSample.mResponsiveness && aSample.mResponsiveness->HasData()) {
     mozilla::TimeDuration delta =
-      threadInfo.GetThreadResponsiveness()->GetUnresponsiveDuration(
-        aSample->timestamp);
+      aSample.mResponsiveness->GetUnresponsiveDuration(aSample.mTimeStamp);
     aBuffer->addTag(ProfileBufferEntry::Responsiveness(delta.ToMilliseconds()));
   }
 
   // rssMemory is equal to 0 when we are not recording.
-  if (aSample->rssMemory != 0) {
-    double rssMemory = static_cast<double>(aSample->rssMemory);
+  if (aSample.mRSSMemory != 0) {
+    double rssMemory = static_cast<double>(aSample.mRSSMemory);
     aBuffer->addTag(ProfileBufferEntry::ResidentMemory(rssMemory));
   }
 
   // ussMemory is equal to 0 when we are not recording.
-  if (aSample->ussMemory != 0) {
-    double ussMemory = static_cast<double>(aSample->ussMemory);
+  if (aSample.mUSSMemory != 0) {
+    double ussMemory = static_cast<double>(aSample.mUSSMemory);
     aBuffer->addTag(ProfileBufferEntry::UnsharedMemory(ussMemory));
-  }
-
-  int frameNumber = gPS->FrameNumber(aLock);
-  if (frameNumber != gPS->LatestRecordedFrameNumber(aLock)) {
-    aBuffer->addTag(ProfileBufferEntry::FrameNumber(frameNumber));
-    gPS->SetLatestRecordedFrameNumber(aLock, frameNumber);
   }
 }
 
@@ -1010,73 +1338,67 @@ Tick(PS::LockRef aLock, ProfileBuffer* aBuffer, TickSample* aSample)
 ////////////////////////////////////////////////////////////////////////
 // BEGIN saving/streaming code
 
-class ProfileSaveEvent final : public nsIProfileSaveEvent
-{
-public:
-  typedef void (*AddSubProfileFunc)(const char* aProfile, void* aClosure);
-  NS_DECL_ISUPPORTS
+const static uint64_t kJS_MAX_SAFE_UINTEGER = +9007199254740991ULL;
 
-  ProfileSaveEvent(AddSubProfileFunc aFunc, void* aClosure)
-    : mFunc(aFunc)
-    , mClosure(aClosure)
-  {}
-
-  NS_IMETHOD AddSubProfile(const char* aProfile) override {
-    mFunc(aProfile, mClosure);
-    return NS_OK;
-  }
-
-private:
-  ~ProfileSaveEvent() {}
-
-  AddSubProfileFunc mFunc;
-  void* mClosure;
-};
-
-NS_IMPL_ISUPPORTS(ProfileSaveEvent, nsIProfileSaveEvent)
-
-static void
-AddSharedLibraryInfoToStream(std::ostream& aStream, const SharedLibrary& aLib)
-{
-  aStream << "{";
-  aStream << "\"start\":" << aLib.GetStart();
-  aStream << ",\"end\":" << aLib.GetEnd();
-  aStream << ",\"offset\":" << aLib.GetOffset();
-  aStream << ",\"name\":\"" << aLib.GetNativeDebugName() << "\"";
-  const std::string& breakpadId = aLib.GetBreakpadId();
-  aStream << ",\"breakpadId\":\"" << breakpadId << "\"";
-  aStream << "}";
+static int64_t
+SafeJSInteger(uint64_t aValue) {
+  return aValue <= kJS_MAX_SAFE_UINTEGER ? int64_t(aValue) : -1;
 }
 
-static std::string
-GetSharedLibraryInfoStringInternal()
+static void
+AddSharedLibraryInfoToStream(JSONWriter& aWriter, const SharedLibrary& aLib)
+{
+  aWriter.StartObjectElement();
+  aWriter.IntProperty("start", SafeJSInteger(aLib.GetStart()));
+  aWriter.IntProperty("end", SafeJSInteger(aLib.GetEnd()));
+  aWriter.IntProperty("offset", SafeJSInteger(aLib.GetOffset()));
+  aWriter.StringProperty("name", NS_ConvertUTF16toUTF8(aLib.GetModuleName()).get());
+  aWriter.StringProperty("path", NS_ConvertUTF16toUTF8(aLib.GetModulePath()).get());
+  aWriter.StringProperty("debugName", NS_ConvertUTF16toUTF8(aLib.GetDebugName()).get());
+  aWriter.StringProperty("debugPath", NS_ConvertUTF16toUTF8(aLib.GetDebugPath()).get());
+  aWriter.StringProperty("breakpadId", aLib.GetBreakpadId().c_str());
+  aWriter.StringProperty("arch", aLib.GetArch().c_str());
+  aWriter.EndObject();
+}
+
+void
+AppendSharedLibraries(JSONWriter& aWriter)
 {
   SharedLibraryInfo info = SharedLibraryInfo::GetInfoForSelf();
-  if (info.GetSize() == 0) {
-    return "[]";
+  info.SortByAddress();
+  for (size_t i = 0; i < info.GetSize(); i++) {
+    AddSharedLibraryInfoToStream(aWriter, info.GetEntry(i));
   }
-
-  std::ostringstream os;
-  os << "[";
-  AddSharedLibraryInfoToStream(os, info.GetEntry(0));
-
-  for (size_t i = 1; i < info.GetSize(); i++) {
-    os << ",";
-    AddSharedLibraryInfoToStream(os, info.GetEntry(i));
-  }
-
-  os << "]";
-  return os.str();
 }
 
+#ifdef MOZ_TASK_TRACER
 static void
-StreamTaskTracer(PS::LockRef aLock, SpliceableJSONWriter& aWriter)
+StreamNameAndThreadId(JSONWriter& aWriter, const char* aName, int aThreadId)
+{
+  aWriter.StartObjectElement();
+  {
+    if (XRE_GetProcessType() == GeckoProcessType_Plugin) {
+      // TODO Add the proper plugin name
+      aWriter.StringProperty("name", "Plugin");
+    } else {
+      aWriter.StringProperty("name", aName);
+    }
+    aWriter.IntProperty("tid", aThreadId);
+  }
+  aWriter.EndObject();
+}
+#endif
+
+static void
+StreamTaskTracer(PSLockRef aLock, SpliceableJSONWriter& aWriter)
 {
 #ifdef MOZ_TASK_TRACER
+  MOZ_RELEASE_ASSERT(CorePS::Exists() && ActivePS::Exists(aLock));
+
   aWriter.StartArrayProperty("data");
   {
     UniquePtr<nsTArray<nsCString>> data =
-      mozilla::tasktracer::GetLoggedData(gPS->StartTime(aLock));
+      mozilla::tasktracer::GetLoggedData(CorePS::ProcessStartTime(aLock));
     for (uint32_t i = 0; i < data->Length(); ++i) {
       aWriter.StringElement((data->ElementAt(i)).get());
     }
@@ -1085,21 +1407,16 @@ StreamTaskTracer(PS::LockRef aLock, SpliceableJSONWriter& aWriter)
 
   aWriter.StartArrayProperty("threads");
   {
-    const PS::ThreadVector& threads = gPS->Threads(aLock);
-    for (size_t i = 0; i < threads.size(); i++) {
-      // Thread meta data
-      ThreadInfo* info = threads.at(i);
-      aWriter.StartObjectElement();
-      {
-        if (XRE_GetProcessType() == GeckoProcessType_Plugin) {
-          // TODO Add the proper plugin name
-          aWriter.StringProperty("name", "Plugin");
-        } else {
-          aWriter.StringProperty("name", info->Name());
-        }
-        aWriter.IntProperty("tid", static_cast<int>(info->ThreadId()));
-      }
-      aWriter.EndObject();
+    const CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(aLock);
+    for (size_t i = 0; i < liveThreads.size(); i++) {
+      ThreadInfo* info = liveThreads.at(i);
+      StreamNameAndThreadId(aWriter, info->Name(), info->ThreadId());
+    }
+
+    const CorePS::ThreadVector& deadThreads = CorePS::DeadThreads(aLock);
+    for (size_t i = 0; i < deadThreads.size(); i++) {
+      ThreadInfo* info = deadThreads.at(i);
+      StreamNameAndThreadId(aWriter, info->Name(), info->ThreadId());
     }
   }
   aWriter.EndArray();
@@ -1110,13 +1427,14 @@ StreamTaskTracer(PS::LockRef aLock, SpliceableJSONWriter& aWriter)
 }
 
 static void
-StreamMetaJSCustomObject(PS::LockRef aLock, SpliceableJSONWriter& aWriter)
+StreamMetaJSCustomObject(PSLockRef aLock, SpliceableJSONWriter& aWriter)
 {
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
+  MOZ_RELEASE_ASSERT(CorePS::Exists() && ActivePS::Exists(aLock));
 
-  aWriter.IntProperty("version", 3);
-  aWriter.DoubleProperty("interval", gPS->Interval(aLock));
-  aWriter.IntProperty("stackwalk", gPS->FeatureStackWalk(aLock));
+  aWriter.IntProperty("version", 6);
+  aWriter.DoubleProperty("interval", ActivePS::Interval(aLock));
+  aWriter.IntProperty("stackwalk", ActivePS::FeatureStackWalk(aLock));
 
 #ifdef DEBUG
   aWriter.IntProperty("debug", 1);
@@ -1130,10 +1448,10 @@ StreamMetaJSCustomObject(PS::LockRef aLock, SpliceableJSONWriter& aWriter)
   aWriter.IntProperty("asyncstack", asyncStacks);
 
   // The "startTime" field holds the number of milliseconds since midnight
-  // January 1, 1970 GMT. This grotty code computes (Now - (Now - StartTime))
-  // to convert gPS->StartTime() into that form.
+  // January 1, 1970 GMT. This grotty code computes (Now - (Now -
+  // ProcessStartTime)) to convert CorePS::ProcessStartTime() into that form.
   mozilla::TimeDuration delta =
-    mozilla::TimeStamp::Now() - gPS->StartTime(aLock);
+    mozilla::TimeStamp::Now() - CorePS::ProcessStartTime(aLock);
   aWriter.DoubleProperty(
     "startTime", static_cast<double>(PR_Now()/1000.0 - delta.ToMilliseconds()));
 
@@ -1186,26 +1504,7 @@ StreamMetaJSCustomObject(PS::LockRef aLock, SpliceableJSONWriter& aWriter)
   }
 }
 
-struct SubprocessClosure
-{
-  explicit SubprocessClosure(SpliceableJSONWriter* aWriter)
-    : mWriter(aWriter)
-  {}
-
-  SpliceableJSONWriter* mWriter;
-};
-
-static void
-SubProcessCallback(const char* aProfile, void* aClosure)
-{
-  // Called by the observer to get their profile data included as a sub profile.
-  SubprocessClosure* closure = (SubprocessClosure*)aClosure;
-
-  // Add the string profile into the profile.
-  closure->mWriter->StringElement(aProfile);
-}
-
-#if defined(PROFILE_JAVA)
+#if defined(GP_OS_android)
 static void
 BuildJavaThreadJSObject(SpliceableJSONWriter& aWriter)
 {
@@ -1261,347 +1560,349 @@ BuildJavaThreadJSObject(SpliceableJSONWriter& aWriter)
 #endif
 
 static void
-StreamJSON(PS::LockRef aLock, SpliceableJSONWriter& aWriter, double aSinceTime)
+locked_profiler_stream_json_for_this_process(PSLockRef aLock,
+                                             SpliceableJSONWriter& aWriter,
+                                             double aSinceTime)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS && gPS->IsActive(aLock));
+  LOG("locked_profiler_stream_json_for_this_process");
 
-  aWriter.Start(SpliceableJSONWriter::SingleLineStyle);
+  MOZ_RELEASE_ASSERT(CorePS::Exists() && ActivePS::Exists(aLock));
+
+  // Put shared library info
+  aWriter.StartArrayProperty("libs");
+  AppendSharedLibraries(aWriter);
+  aWriter.EndArray();
+
+  // Put meta data
+  aWriter.StartObjectProperty("meta");
   {
-    // Put shared library info
-    aWriter.StringProperty("libs",
-                           GetSharedLibraryInfoStringInternal().c_str());
-
-    // Put meta data
-    aWriter.StartObjectProperty("meta");
-    {
-      StreamMetaJSCustomObject(aLock, aWriter);
-    }
-    aWriter.EndObject();
-
-    // Data of TaskTracer doesn't belong in the circular buffer.
-    if (gPS->FeatureTaskTracer(aLock)) {
-      aWriter.StartObjectProperty("tasktracer");
-      StreamTaskTracer(aLock, aWriter);
-      aWriter.EndObject();
-    }
-
-    // Lists the samples for each thread profile
-    aWriter.StartArrayProperty("threads");
-    {
-      gPS->SetIsPaused(aLock, true);
-
-      {
-        const PS::ThreadVector& threads = gPS->Threads(aLock);
-        for (size_t i = 0; i < threads.size(); i++) {
-          // Thread not being profiled, skip it
-          ThreadInfo* info = threads.at(i);
-          if (!info->HasProfile()) {
-            continue;
-          }
-
-          // Note that we intentionally include thread profiles which
-          // have been marked for pending delete.
-
-          info->StreamJSON(gPS->Buffer(aLock), aWriter, gPS->StartTime(aLock),
-                           aSinceTime);
-        }
-      }
-
-      // When notifying observers in other places in this file we are careful
-      // to do it when gPSMutex is unlocked, to avoid deadlocks. But that's not
-      // necessary here, because "profiler-subprocess" observers just call back
-      // into SubprocessCallback, which is simple and doesn't lock gPSMutex.
-      if (CanNotifyObservers()) {
-        // Send a event asking any subprocesses (plugins) to
-        // give us their information
-        SubprocessClosure closure(&aWriter);
-        nsCOMPtr<nsIObserverService> os =
-          mozilla::services::GetObserverService();
-        if (os) {
-          RefPtr<ProfileSaveEvent> pse =
-            new ProfileSaveEvent(SubProcessCallback, &closure);
-          os->NotifyObservers(pse, "profiler-subprocess", nullptr);
-        }
-      }
-
-#if defined(PROFILE_JAVA)
-      if (gPS->FeatureJava(aLock)) {
-        java::GeckoJavaSampler::Pause();
-
-        aWriter.Start();
-        {
-          BuildJavaThreadJSObject(aWriter);
-        }
-        aWriter.End();
-
-        java::GeckoJavaSampler::Unpause();
-      }
-#endif
-
-      gPS->SetIsPaused(aLock, false);
-    }
-    aWriter.EndArray();
+    StreamMetaJSCustomObject(aLock, aWriter);
   }
-  aWriter.End();
+  aWriter.EndObject();
+
+  // Data of TaskTracer doesn't belong in the circular buffer.
+  if (ActivePS::FeatureTaskTracer(aLock)) {
+    aWriter.StartObjectProperty("tasktracer");
+    StreamTaskTracer(aLock, aWriter);
+    aWriter.EndObject();
+  }
+
+  // Lists the samples for each thread profile
+  aWriter.StartArrayProperty("threads");
+  {
+    const CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(aLock);
+    for (size_t i = 0; i < liveThreads.size(); i++) {
+      ThreadInfo* info = liveThreads.at(i);
+      if (!info->IsBeingProfiled()) {
+        continue;
+      }
+      info->StreamJSON(ActivePS::Buffer(aLock), aWriter,
+                       CorePS::ProcessStartTime(aLock), aSinceTime);
+    }
+
+    const CorePS::ThreadVector& deadThreads = CorePS::DeadThreads(aLock);
+    for (size_t i = 0; i < deadThreads.size(); i++) {
+      ThreadInfo* info = deadThreads.at(i);
+      MOZ_ASSERT(info->IsBeingProfiled());
+      info->StreamJSON(ActivePS::Buffer(aLock), aWriter,
+                       CorePS::ProcessStartTime(aLock), aSinceTime);
+    }
+
+#if defined(GP_OS_android)
+    if (ActivePS::FeatureJava(aLock)) {
+      java::GeckoJavaSampler::Pause();
+
+      aWriter.Start();
+      {
+        BuildJavaThreadJSObject(aWriter);
+      }
+      aWriter.End();
+
+      java::GeckoJavaSampler::Unpause();
+    }
+#endif
+  }
+  aWriter.EndArray();
 }
 
-UniquePtr<char[]>
-ToJSON(PS::LockRef aLock, double aSinceTime)
+bool
+profiler_stream_json_for_this_process(SpliceableJSONWriter& aWriter, double aSinceTime)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS && gPS->IsActive(aLock));
+  LOG("profiler_stream_json_for_this_process");
 
-  SpliceableChunkedJSONWriter b;
-  StreamJSON(aLock, b, aSinceTime);
-  return b.WriteFunc()->CopyData();
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
+
+  PSAutoLock lock(gPSMutex);
+
+  if (!ActivePS::Exists(lock)) {
+    return false;
+  }
+
+  locked_profiler_stream_json_for_this_process(lock, aWriter, aSinceTime);
+  return true;
 }
 
 // END saving/streaming code
 ////////////////////////////////////////////////////////////////////////
 
-ProfilerMarker::ProfilerMarker(const char* aMarkerName,
-                               ProfilerMarkerPayload* aPayload,
-                               double aTime)
-  : mMarkerName(strdup(aMarkerName))
-  , mPayload(aPayload)
-  , mTime(aTime)
-{
-}
-
-ProfilerMarker::~ProfilerMarker() {
-  free(mMarkerName);
-  delete mPayload;
-}
-
-void
-ProfilerMarker::SetGeneration(uint32_t aGenID) {
-  mGenID = aGenID;
-}
-
-double
-ProfilerMarker::GetTime() const {
-  return mTime;
-}
-
-void ProfilerMarker::StreamJSON(SpliceableJSONWriter& aWriter,
-                                const TimeStamp& aStartTime,
-                                UniqueStacks& aUniqueStacks) const
-{
-  // Schema:
-  //   [name, time, data]
-
-  aWriter.StartArrayElement();
-  {
-    aUniqueStacks.mUniqueStrings.WriteElement(aWriter, GetMarkerName());
-    aWriter.DoubleElement(mTime);
-    // TODO: Store the callsite for this marker if available:
-    // if have location data
-    //   b.NameValue(marker, "location", ...);
-    if (mPayload) {
-      aWriter.StartObjectElement();
-      {
-          mPayload->StreamPayload(aWriter, aStartTime, aUniqueStacks);
-      }
-      aWriter.EndObject();
-    }
-  }
-  aWriter.EndArray();
-}
-
-// Verbosity control for the profiler.  The aim is to check env var
-// MOZ_PROFILER_VERBOSE only once.
-
-enum class Verbosity : int8_t { UNCHECKED, NOTVERBOSE, VERBOSE };
-
-// The verbosity global and the mutex used to protect it. Unlike other globals
-// in this file, gVerbosity is not within ProfilerState because it can be used
-// before gPS is created.
-static Verbosity gVerbosity = Verbosity::UNCHECKED;
-static StaticMutex gVerbosityMutex;
-
-bool
-profiler_verbose()
-{
-  StaticMutexAutoLock lock(gVerbosityMutex);
-
-  if (gVerbosity == Verbosity::UNCHECKED) {
-    gVerbosity = getenv("MOZ_PROFILER_VERBOSE")
-               ? Verbosity::VERBOSE
-               : Verbosity::NOTVERBOSE;
-  }
-
-  return gVerbosity == Verbosity::VERBOSE;
-}
-
-static bool
-set_profiler_interval(PS::LockRef aLock, const char* aInterval)
-{
-  if (aInterval) {
-    errno = 0;
-    long int n = strtol(aInterval, nullptr, 10);
-    if (errno == 0 && 1 <= n && n <= 1000) {
-      gPS->SetEnvVarInterval(aLock, n);
-      return true;
-    }
-    return false;
-  }
-
-  return true;
-}
-
-static bool
-set_profiler_entries(PS::LockRef aLock, const char* aEntries)
-{
-  if (aEntries) {
-    errno = 0;
-    long int n = strtol(aEntries, nullptr, 10);
-    if (errno == 0 && n > 0) {
-      gPS->SetEnvVarEntries(aLock, n);
-      return true;
-    }
-    return false;
-  }
-
-  return true;
-}
-
-static bool
-is_native_unwinding_avail()
-{
-# if defined(HAVE_NATIVE_UNWIND)
-  return true;
-#else
-  return false;
-#endif
-}
-
 static void
-profiler_usage(int aExitCode)
+PrintUsageThenExit(int aExitCode)
 {
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
 
-  // Force-enable verbosity so that LOG prints something. The LOG calls below
-  // lock gVerbosityMutex themselves, so this scope only needs to cover this
-  // assignment.
-  {
-    StaticMutexAutoLock lock(gVerbosityMutex);
-    gVerbosity = Verbosity::VERBOSE;
-  }
-
-  LOG ("");
-  LOG ("Environment variable usage:");
-  LOG ("");
-  LOG ("  MOZ_PROFILER_HELP");
-  LOG ("  If set to any value, prints this message.");
-  LOG ("");
-  LOG ("  MOZ_PROFILER_ENTRIES=<1..>      (count)");
-  LOG ("  If unset, platform default is used.");
-  LOG ("");
-  LOG ("  MOZ_PROFILER_INTERVAL=<1..1000> (milliseconds)");
-  LOG ("  If unset, platform default is used.");
-  LOG ("");
-  LOG ("  MOZ_PROFILER_VERBOSE");
-  LOG ("  If set to any value, increases verbosity (recommended).");
-  LOG ("");
-  LOG ("  MOZ_PROFILER_LUL_TEST");
-  LOG ("  If set to any value, runs LUL unit tests at startup of");
-  LOG ("  the unwinder thread, and prints a short summary of ");
-  LOG ("  results.");
-  LOG ("");
-  LOGF("  This platform %s native unwinding.",
-       is_native_unwinding_avail() ? "supports" : "does not support");
-  LOG ("");
+  printf(
+    "\n"
+    "Profiler environment variable usage:\n"
+    "\n"
+    "  MOZ_PROFILER_HELP\n"
+    "  If set to any value, prints this message.\n"
+    "\n"
+    "  MOZ_LOG\n"
+    "  Enables logging. The levels of logging available are\n"
+    "  'prof:3' (least verbose), 'prof:4', 'prof:5' (most verbose).\n"
+    "\n"
+    "  MOZ_PROFILER_STARTUP\n"
+    "  If set to any value, starts the profiler immediately on start-up.\n"
+    "  Useful if you want profile code that runs very early.\n"
+    "\n"
+    "  MOZ_PROFILER_STARTUP_ENTRIES=<1..>\n"
+    "  If MOZ_PROFILER_STARTUP is set, specifies the number of entries in\n"
+    "  the profiler's circular buffer when the profiler is first started.\n"
+    "  If unset, the platform default is used.\n"
+    "\n"
+    "  MOZ_PROFILER_STARTUP_INTERVAL=<1..1000>\n"
+    "  If MOZ_PROFILER_STARTUP is set, specifies the sample interval,\n"
+    "  measured in milliseconds, when the profiler is first started.\n"
+    "  If unset, the platform default is used.\n"
+    "\n"
+    "  MOZ_PROFILER_SHUTDOWN\n"
+    "  If set, the profiler saves a profile to the named file on shutdown.\n"
+    "\n"
+    "  MOZ_PROFILER_LUL_TEST\n"
+    "  If set to any value, runs LUL unit tests at startup.\n"
+    "\n"
+    "  This platform %s native unwinding.\n"
+    "\n",
+#if defined(HAVE_NATIVE_UNWIND)
+    "supports"
+#else
+    "does not support"
+#endif
+  );
 
   exit(aExitCode);
 }
 
-// Read env vars at startup, so as to set:
-//   gPS->mEnvVarEntries, gPS->mEnvVarInterval
-static void
-ReadProfilerEnvVars(PS::LockRef aLock)
-{
-  const char* help     = getenv("MOZ_PROFILER_HELP");
-  const char* entries  = getenv("MOZ_PROFILER_ENTRIES");
-  const char* interval = getenv("MOZ_PROFILER_INTERVAL");
+////////////////////////////////////////////////////////////////////////
+// BEGIN SamplerThread
 
-  if (help) {
-    profiler_usage(0); // terminates execution
-  }
-
-  if (!set_profiler_entries(aLock, entries) ||
-      !set_profiler_interval(aLock, interval)) {
-    profiler_usage(1); // terminates execution
-  }
-
-  LOGF("entries  = %d (zero means \"platform default\")",
-       gPS->EnvVarEntries(aLock));
-  LOGF("interval = %d ms (zero means \"platform default\")",
-       gPS->EnvVarInterval(aLock));
-}
-
-#ifdef HAVE_VA_COPY
-#define VARARGS_ASSIGN(foo, bar)     VA_COPY(foo,bar)
-#elif defined(HAVE_VA_LIST_AS_ARRAY)
-#define VARARGS_ASSIGN(foo, bar)     foo[0] = bar[0]
-#else
-#define VARARGS_ASSIGN(foo, bar)     (foo) = (bar)
+#if defined(GP_OS_linux) || defined(GP_OS_android)
+struct SigHandlerCoordinator;
 #endif
 
-void
-profiler_log(const char* aStr)
-{
-  // This function runs both on and off the main thread.
+// The sampler thread controls sampling and runs whenever the profiler is
+// active. It periodically runs through all registered threads, finds those
+// that should be sampled, then pauses and samples them.
 
-  profiler_tracing("log", aStr, TRACING_EVENT);
+class SamplerThread
+{
+public:
+  // Creates a sampler thread, but doesn't start it.
+  SamplerThread(PSLockRef aLock, uint32_t aActivityGeneration,
+                double aIntervalMilliseconds);
+  ~SamplerThread();
+
+  // This runs on the sampler thread.  It suspends and resumes the samplee
+  // threads.
+  void SuspendAndSampleAndResumeThread(PSLockRef aLock, TickSample& aSample);
+
+  // This runs on (is!) the sampler thread.
+  void Run();
+
+  // This runs on the main thread.
+  void Stop(PSLockRef aLock);
+
+private:
+  // This suspends the calling thread for the given number of microseconds.
+  // Best effort timing.
+  void SleepMicro(uint32_t aMicroseconds);
+
+  // The activity generation, for detecting when the sampler thread must stop.
+  const uint32_t mActivityGeneration;
+
+  // The interval between samples, measured in microseconds.
+  const int mIntervalMicroseconds;
+
+  // The OS-specific handle for the sampler thread.
+#if defined(GP_OS_windows)
+  HANDLE mThread;
+#elif defined(GP_OS_darwin) || defined(GP_OS_linux) || defined(GP_OS_android)
+  pthread_t mThread;
+#endif
+
+#if defined(GP_OS_linux) || defined(GP_OS_android)
+  // Used to restore the SIGPROF handler when ours is removed.
+  struct sigaction mOldSigprofHandler;
+
+  // This process' ID.  Needed as an argument for tgkill in
+  // SuspendAndSampleAndResumeThread.
+  int mMyPid;
+
+public:
+  // The sampler thread's ID.  Used to assert that it is not sampling itself,
+  // which would lead to deadlock.
+  int mSamplerTid;
+
+  // This is the one-and-only variable used to communicate between the sampler
+  // thread and the samplee thread's signal handler. It's static because the
+  // samplee thread's signal handler is static.
+  static struct SigHandlerCoordinator* sSigHandlerCoordinator;
+#endif
+
+private:
+  SamplerThread(const SamplerThread&) = delete;
+  void operator=(const SamplerThread&) = delete;
+};
+
+// This function is required because we need to create a SamplerThread within
+// ActivePS's constructor, but SamplerThread is defined after ActivePS. It
+// could probably be removed by moving some code around.
+static SamplerThread*
+NewSamplerThread(PSLockRef aLock, uint32_t aGeneration, double aInterval)
+{
+  return new SamplerThread(aLock, aGeneration, aInterval);
 }
 
-static void
-locked_profiler_add_marker(PS::LockRef aLock, const char* aMarker,
-                           ProfilerMarkerPayload* aPayload);
-
+// This function is the sampler thread.  This implementation is used for all
+// targets.
 void
-profiler_log(const char* aFmt, va_list aArgs)
+SamplerThread::Run()
 {
-  // This function runs both on and off the main thread.
+  PR_SetCurrentThreadName("SamplerThread");
 
-  MOZ_RELEASE_ASSERT(gPS);
+  // This will be positive if we are running behind schedule (sampling less
+  // frequently than desired) and negative if we are ahead of schedule.
+  TimeDuration lastSleepOvershoot = 0;
+  TimeStamp sampleStart = TimeStamp::Now();
 
-  PS::AutoLock lock(gPSMutex);
+  while (true) {
+    // This scope is for |lock|. It ends before we sleep below.
+    {
+      PSAutoLock lock(gPSMutex);
 
-  if (!gPS->IsActive(lock) || gPS->FeaturePrivacy(lock)) {
-    return;
-  }
+      if (!ActivePS::Exists(lock)) {
+        return;
+      }
 
-  // nsAutoCString AppendPrintf would be nicer but this is mozilla external
-  // code.
-  char buf[2048];
-  va_list argsCpy;
-  VARARGS_ASSIGN(argsCpy, aArgs);
-  int required = VsprintfLiteral(buf, aFmt, argsCpy);
-  va_end(argsCpy);
+      // At this point profiler_stop() might have been called, and
+      // profiler_start() might have been called on another thread. If this
+      // happens the generation won't match.
+      if (ActivePS::Generation(lock) != mActivityGeneration) {
+        return;
+      }
 
-  if (required < 0) {
-    // silently drop for now
+      ActivePS::Buffer(lock)->deleteExpiredStoredMarkers();
 
-  } else if (required < 2048) {
-    auto marker = new ProfilerMarkerTracing("log", TRACING_EVENT);
-    locked_profiler_add_marker(lock, buf, marker);
+      if (!ActivePS::IsPaused(lock)) {
+        const CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(lock);
+        for (uint32_t i = 0; i < liveThreads.size(); i++) {
+          ThreadInfo* info = liveThreads.at(i);
 
-  } else {
-    char* heapBuf = new char[required + 1];
-    va_list argsCpy;
-    VARARGS_ASSIGN(argsCpy, aArgs);
-    vsnprintf(heapBuf, required + 1, aFmt, argsCpy);
-    va_end(argsCpy);
-    // EVENT_BACKTRACE could be used to get a source for all log events. This
-    // could be a runtime flag later.
-    auto marker = new ProfilerMarkerTracing("log", TRACING_EVENT);
-    locked_profiler_add_marker(lock, heapBuf, marker);
-    delete[] heapBuf;
+          if (!info->IsBeingProfiled()) {
+            // We are not interested in profiling this thread.
+            continue;
+          }
+
+          // If the thread is asleep and has been sampled before in the same
+          // sleep episode, find and copy the previous sample, as that's
+          // cheaper than taking a new sample.
+          if (info->RacyInfo()->CanDuplicateLastSampleDueToSleep()) {
+            bool dup_ok =
+              ActivePS::Buffer(lock)->DuplicateLastSample(
+                info->ThreadId(), CorePS::ProcessStartTime(lock),
+                info->LastSample());
+            if (dup_ok) {
+              continue;
+            }
+          }
+
+          // We only track responsiveness for the main thread.
+          if (info->IsMainThread()) {
+            info->GetThreadResponsiveness()->Update();
+          }
+
+          // We only get the memory measurements once for all live threads.
+          int64_t rssMemory = 0;
+          int64_t ussMemory = 0;
+          if (i == 0 && ActivePS::FeatureMemory(lock)) {
+            rssMemory = nsMemoryReporterManager::ResidentFast();
+#if defined(GP_OS_linux) || defined(GP_OS_android)
+            ussMemory = nsMemoryReporterManager::ResidentUnique();
+#endif
+          }
+
+          TickSample sample(info, rssMemory, ussMemory);
+
+          SuspendAndSampleAndResumeThread(lock, sample);
+        }
+
+#if defined(USE_LUL_STACKWALK)
+        // The LUL unwind object accumulates frame statistics. Periodically we
+        // should poke it to give it a chance to print those statistics.  This
+        // involves doing I/O (fprintf, __android_log_print, etc.) and so
+        // can't safely be done from the critical section inside
+        // SuspendAndSampleAndResumeThread, which is why it is done here.
+        CorePS::Lul(lock)->MaybeShowStats();
+#endif
+      }
+    }
+    // gPSMutex is not held after this point.
+
+    // Calculate how long a sleep to request.  After the sleep, measure how
+    // long we actually slept and take the difference into account when
+    // calculating the sleep interval for the next iteration.  This is an
+    // attempt to keep "to schedule" in the presence of inaccuracy of the
+    // actual sleep intervals.
+    TimeStamp targetSleepEndTime =
+      sampleStart + TimeDuration::FromMicroseconds(mIntervalMicroseconds);
+    TimeStamp beforeSleep = TimeStamp::Now();
+    TimeDuration targetSleepDuration = targetSleepEndTime - beforeSleep;
+    double sleepTime = std::max(0.0, (targetSleepDuration -
+                                      lastSleepOvershoot).ToMicroseconds());
+    SleepMicro(static_cast<uint32_t>(sleepTime));
+    sampleStart = TimeStamp::Now();
+    lastSleepOvershoot =
+      sampleStart - (beforeSleep + TimeDuration::FromMicroseconds(sleepTime));
   }
 }
+
+// We #include these files directly because it means those files can use
+// declarations from this file trivially.  These provide target-specific
+// implementations of all SamplerThread methods except Run().
+#if defined(GP_OS_windows)
+# include "platform-win32.cpp"
+#elif defined(GP_OS_darwin)
+# include "platform-macos.cpp"
+#elif defined(GP_OS_linux) || defined(GP_OS_android)
+# include "platform-linux-android.cpp"
+#else
+# error "bad platform"
+#endif
+
+UniquePlatformData
+AllocPlatformData(int aThreadId)
+{
+  return UniquePlatformData(new PlatformData(aThreadId));
+}
+
+void
+PlatformDataDestructor::operator()(PlatformData* aData)
+{
+  delete aData;
+}
+
+// END SamplerThread
+////////////////////////////////////////////////////////////////////////
 
 ////////////////////////////////////////////////////////////////////////
 // BEGIN externally visible functions
@@ -1615,46 +1916,24 @@ GeckoProfilerReporter::CollectReports(nsIHandleReportCallback* aHandleReport,
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   size_t profSize = 0;
-#if defined(USE_LUL_STACKWALK)
   size_t lulSize = 0;
-#endif
 
   {
-    PS::AutoLock lock(gPSMutex);
+    PSAutoLock lock(gPSMutex);
 
-    if (gPS) {
-      profSize = GeckoProfilerMallocSizeOf(gPS);
+    if (CorePS::Exists()) {
+      CorePS::AddSizeOf(lock, GeckoProfilerMallocSizeOf, profSize, lulSize);
+    }
 
-      const PS::ThreadVector& threads = gPS->Threads(lock);
-      for (uint32_t i = 0; i < threads.size(); i++) {
-        ThreadInfo* info = threads.at(i);
-        profSize += info->SizeOfIncludingThis(GeckoProfilerMallocSizeOf);
-      }
-
-      if (gPS->IsActive(lock)) {
-        profSize +=
-          gPS->Buffer(lock)->SizeOfIncludingThis(GeckoProfilerMallocSizeOf);
-      }
-
-      // Measurement of the following things may be added later if DMD finds it
-      // is worthwhile:
-      // - gPS->mFeatures
-      // - gPS->mThreadNameFilters
-      // - gPS->mThreads itself (its elements' children are measured above)
-      // - gPS->mGatherer
-      // - gPS->mInterposeObserver
-
-#if defined(USE_LUL_STACKWALK)
-      lul::LUL* lul = gPS->LUL(lock);
-      lulSize = lul ? lul->SizeOfIncludingThis(GeckoProfilerMallocSizeOf) : 0;
-#endif
+    if (ActivePS::Exists(lock)) {
+      profSize += ActivePS::SizeOf(lock, GeckoProfilerMallocSizeOf);
     }
   }
 
   MOZ_COLLECT_REPORT(
     "explicit/profiler/profiler-state", KIND_HEAP, UNITS_BYTES, profSize,
-    "Memory used by the Gecko Profiler's ProfilerState object (excluding "
-    "memory used by LUL).");
+    "Memory used by the Gecko Profiler's global state (excluding memory used "
+    "by LUL).");
 
 #if defined(USE_LUL_STACKWALK)
   MOZ_COLLECT_REPORT(
@@ -1667,105 +1946,60 @@ GeckoProfilerReporter::CollectReports(nsIHandleReportCallback* aHandleReport,
 
 NS_IMPL_ISUPPORTS(GeckoProfilerReporter, nsIMemoryReporter)
 
-static bool
-ThreadSelected(PS::LockRef aLock, const char* aThreadName)
+// Find the ThreadInfo for the current thread. This should only be called in
+// places where TLSInfo can't be used. On success, *aIndexOut is set to the
+// index if it is non-null.
+static ThreadInfo*
+FindLiveThreadInfo(PSLockRef aLock, int* aIndexOut = nullptr)
 {
-  // This function runs both on and off the main thread.
-
-  MOZ_RELEASE_ASSERT(gPS);
-
-  const Vector<std::string>& threadNameFilters = gPS->ThreadNameFilters(aLock);
-
-  if (threadNameFilters.empty()) {
-    return true;
-  }
-
-  std::string name = aThreadName;
-  std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-
-  for (uint32_t i = 0; i < threadNameFilters.length(); ++i) {
-    std::string filter = threadNameFilters[i];
-    std::transform(filter.begin(), filter.end(), filter.begin(), ::tolower);
-
-    // Crude, non UTF-8 compatible, case insensitive substring search
-    if (name.find(filter) != std::string::npos) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-static void
-MaybeSetProfile(PS::LockRef aLock, ThreadInfo* aInfo)
-{
-  // This function runs both on and off the main thread.
-
-  MOZ_RELEASE_ASSERT(gPS);
-
-  if ((aInfo->IsMainThread() || gPS->FeatureThreads(aLock)) &&
-      ThreadSelected(aLock, aInfo->Name())) {
-    aInfo->SetHasProfile();
-  }
-}
-
-static void
-locked_register_thread(PS::LockRef aLock, const char* aName, void* stackTop)
-{
-  // This function runs both on and off the main thread.
-
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::ThreadVector& threads = gPS->Threads(aLock);
+  ThreadInfo* ret = nullptr;
   Thread::tid_t id = Thread::GetCurrentId();
-  for (uint32_t i = 0; i < threads.size(); i++) {
-    ThreadInfo* info = threads.at(i);
-    if (info->ThreadId() == id && !info->IsPendingDelete()) {
-      // Thread already registered. This means the first unregister will be
-      // too early.
-      MOZ_ASSERT(false);
-      return;
+  const CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(aLock);
+  for (uint32_t i = 0; i < liveThreads.size(); i++) {
+    ThreadInfo* info = liveThreads.at(i);
+    if (info->ThreadId() == id) {
+      if (aIndexOut) {
+        *aIndexOut = i;
+      }
+      ret = info;
+      break;
     }
   }
 
-  if (!tlsPseudoStack.init()) {
+  return ret;
+}
+
+static void
+locked_register_thread(PSLockRef aLock, const char* aName, void* aStackTop)
+{
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
+
+  MOZ_RELEASE_ASSERT(!FindLiveThreadInfo(aLock));
+
+  if (!TLSInfo::Init(aLock)) {
     return;
   }
-  NotNull<PseudoStack*> stack = WrapNotNull(new PseudoStack());
-  tlsPseudoStack.set(stack);
 
-  ThreadInfo* info =
-    new ThreadInfo(aName, id, NS_IsMainThread(), stack, stackTop);
+  ThreadInfo* info = new ThreadInfo(aName, Thread::GetCurrentId(),
+                                    NS_IsMainThread(), aStackTop);
+  TLSInfo::SetInfo(aLock, info);
 
-  MaybeSetProfile(aLock, info);
-
-  // This must come after the MaybeSetProfile() call.
-  if (gPS->IsActive(aLock) && info->HasProfile() && gPS->FeatureJS(aLock)) {
-    // This startJSSampling() call is on-thread, so we can poll manually to
-    // start JS sampling immediately.
-    stack->startJSSampling();
-    stack->pollJSSampling();
+  if (ActivePS::Exists(aLock) && ActivePS::ShouldProfileThread(aLock, info)) {
+    info->StartProfiling();
+    if (ActivePS::FeatureJS(aLock)) {
+      // This StartJSSampling() call is on-thread, so we can poll manually to
+      // start JS sampling immediately.
+      info->StartJSSampling();
+      info->PollJSSampling();
+    }
   }
 
-  threads.push_back(info);
+  CorePS::LiveThreads(aLock).push_back(info);
 }
 
-// We #include these files directly because it means those files can use
-// declarations from this file trivially.
-#if defined(GP_OS_windows)
-# include "platform-win32.cpp"
-#elif defined(GP_OS_darwin)
-# include "platform-macos.cpp"
-#elif defined(GP_OS_linux) || defined(GP_OS_android)
-# include "platform-linux-android.cpp"
-#else
-# error "bad platform"
-#endif
-
 static void
-NotifyProfilerStarted(const int aEntries, double aInterval,
-                      const char** aFeatures, uint32_t aFeatureCount,
-                      const char** aThreadNameFilters, uint32_t aFilterCount)
+NotifyProfilerStarted(const int aEntries, double aInterval, uint32_t aFeatures,
+                      const char** aFilters, uint32_t aFilterCount)
 {
   if (!CanNotifyObservers()) {
     return;
@@ -1776,19 +2010,13 @@ NotifyProfilerStarted(const int aEntries, double aInterval,
     return;
   }
 
-  nsTArray<nsCString> featuresArray;
-  for (size_t i = 0; i < aFeatureCount; ++i) {
-    featuresArray.AppendElement(aFeatures[i]);
-  }
-
-  nsTArray<nsCString> threadNameFiltersArray;
+  nsTArray<nsCString> filtersArray;
   for (size_t i = 0; i < aFilterCount; ++i) {
-    threadNameFiltersArray.AppendElement(aThreadNameFilters[i]);
+    filtersArray.AppendElement(aFilters[i]);
   }
 
   nsCOMPtr<nsIProfilerStartParams> params =
-    new nsProfilerStartParams(aEntries, aInterval, featuresArray,
-                              threadNameFiltersArray);
+    new nsProfilerStartParams(aEntries, aInterval, aFeatures, filtersArray);
 
   os->NotifyObservers(params, "profiler-started", nullptr);
 }
@@ -1809,45 +2037,41 @@ NotifyObservers(const char* aTopic)
 }
 
 static void
-locked_profiler_start(PS::LockRef aLock, const int aEntries, double aInterval,
-                      const char** aFeatures, uint32_t aFeatureCount,
-                      const char** aThreadNameFilters, uint32_t aFilterCount);
+locked_profiler_start(PSLockRef aLock, const int aEntries, double aInterval,
+                      uint32_t aFeatures,
+                      const char** aFilters, uint32_t aFilterCount);
 
 void
 profiler_init(void* aStackTop)
 {
-  LOG("BEGIN profiler_init");
+  LOG("profiler_init");
 
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(!gPS);
+  MOZ_RELEASE_ASSERT(!CorePS::Exists());
 
-  const char* features[] = { "js"
-#if defined(PROFILE_JAVA)
-                           , "java"
+  uint32_t features =
+#if defined(GP_OS_android)
+                      ProfilerFeature::Java |
 #endif
-                           , "leaf"
+                      ProfilerFeature::JS |
+                      ProfilerFeature::Leaf |
 #if defined(HAVE_NATIVE_UNWIND)
-                           , "stackwalk"
+                      ProfilerFeature::StackWalk |
 #endif
-                           , "threads"
-                           };
+                      ProfilerFeature::Threads |
+                      0;
 
-  const char* threadFilters[] = { "GeckoMain", "Compositor" };
+  const char* filters[] = { "GeckoMain", "Compositor" };
+
+  if (getenv("MOZ_PROFILER_HELP")) {
+    PrintUsageThenExit(0); // terminates execution
+  }
 
   {
-    PS::AutoLock lock(gPSMutex);
+    PSAutoLock lock(gPSMutex);
 
-    // We've passed the possible failure point. Instantiate gPS, which
+    // We've passed the possible failure point. Instantiate CorePS, which
     // indicates that the profiler has initialized successfully.
-    gPS = new PS();
-
-    set_stderr_callback(profiler_log);
-
-    bool ignore;
-    gPS->SetStartTime(lock, mozilla::TimeStamp::ProcessCreation(ignore));
-
-    // Read settings from environment variables.
-    ReadProfilerEnvVars(lock);
+    CorePS::Create(lock);
 
     locked_register_thread(lock, kMainThreadName, aStackTop);
 
@@ -1858,64 +2082,80 @@ profiler_init(void* aStackTop)
     mozilla::tasktracer::InitTaskTracer();
 #endif
 
-#if defined(PROFILE_JAVA)
+#if defined(GP_OS_android)
     if (mozilla::jni::IsFennec()) {
       GeckoJavaSampler::Init();
     }
 #endif
 
-    // (Linux-only) We could create gPS->mLUL and read unwind info into it at
-    // this point. That would match the lifetime implied by destruction of it
-    // in profiler_shutdown() just below. However, that gives a big delay on
+    // (Linux-only) We could create CorePS::mLul and read unwind info into it
+    // at this point. That would match the lifetime implied by destruction of
+    // it in profiler_shutdown() just below. However, that gives a big delay on
     // startup, even if no profiling is actually to be done. So, instead, it is
     // created on demand at the first call to PlatformStart().
 
-    // We can't open pref so we use an environment variable to know if we
-    // should trigger the profiler on startup.
-    // NOTE: Default
-    const char *val = getenv("MOZ_PROFILER_STARTUP");
-    if (!val || !*val) {
-      LOG("END   profiler_init: MOZ_PROFILER_STARTUP not set");
+    if (!getenv("MOZ_PROFILER_STARTUP")) {
       return;
     }
 
-    locked_profiler_start(lock, PROFILE_DEFAULT_ENTRIES,
-                          PROFILE_DEFAULT_INTERVAL,
-                          features, MOZ_ARRAY_LENGTH(features),
-                          threadFilters, MOZ_ARRAY_LENGTH(threadFilters));
+    LOG("- MOZ_PROFILER_STARTUP is set");
+
+    int entries = PROFILER_DEFAULT_ENTRIES;
+    const char* startupEntries = getenv("MOZ_PROFILER_STARTUP_ENTRIES");
+    if (startupEntries) {
+      errno = 0;
+      entries = strtol(startupEntries, nullptr, 10);
+      if (errno == 0 && entries > 0) {
+        LOG("- MOZ_PROFILER_STARTUP_ENTRIES = %d", entries);
+      } else {
+        PrintUsageThenExit(1);
+      }
+    }
+
+    int interval = PROFILER_DEFAULT_INTERVAL;
+    const char* startupInterval = getenv("MOZ_PROFILER_STARTUP_INTERVAL");
+    if (startupInterval) {
+      errno = 0;
+      interval = strtol(startupInterval, nullptr, 10);
+      if (errno == 0 && 1 <= interval && interval <= 1000) {
+        LOG("- MOZ_PROFILER_STARTUP_INTERVAL = %d", interval);
+      } else {
+        PrintUsageThenExit(1);
+      }
+    }
+
+    locked_profiler_start(lock, entries, interval, features,
+                          filters, MOZ_ARRAY_LENGTH(filters));
   }
 
   // We do this with gPSMutex unlocked. The comment in profiler_stop() explains
   // why.
-  NotifyProfilerStarted(PROFILE_DEFAULT_ENTRIES, PROFILE_DEFAULT_INTERVAL,
-                        features, MOZ_ARRAY_LENGTH(features),
-                        threadFilters, MOZ_ARRAY_LENGTH(threadFilters));
-
-  LOG("END   profiler_init");
+  NotifyProfilerStarted(PROFILER_DEFAULT_ENTRIES, PROFILER_DEFAULT_INTERVAL,
+                        features, filters, MOZ_ARRAY_LENGTH(filters));
 }
 
 static void
-locked_profiler_save_profile_to_file(PS::LockRef aLock, const char* aFilename);
+locked_profiler_save_profile_to_file(PSLockRef aLock, const char* aFilename);
 
 static SamplerThread*
-locked_profiler_stop(PS::LockRef aLock);
+locked_profiler_stop(PSLockRef aLock);
 
 void
 profiler_shutdown()
 {
-  LOG("BEGIN profiler_shutdown");
+  LOG("profiler_shutdown");
 
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   // If the profiler is active we must get a handle to the SamplerThread before
-  // gPS is destroyed, in order to delete it.
+  // ActivePS is destroyed, in order to delete it.
   SamplerThread* samplerThread = nullptr;
   {
-    PS::AutoLock lock(gPSMutex);
+    PSAutoLock lock(gPSMutex);
 
     // Save the profile on shutdown if requested.
-    if (gPS->IsActive(lock)) {
+    if (ActivePS::Exists(lock)) {
       const char* filename = getenv("MOZ_PROFILER_SHUTDOWN");
       if (filename) {
         locked_profiler_save_profile_to_file(lock, filename);
@@ -1924,32 +2164,11 @@ profiler_shutdown()
       samplerThread = locked_profiler_stop(lock);
     }
 
-    set_stderr_callback(nullptr);
+    CorePS::Destroy(lock);
 
-    PS::ThreadVector& threads = gPS->Threads(lock);
-    while (threads.size() > 0) {
-      delete threads.back();
-      threads.pop_back();
-    }
-
-#if defined(USE_LUL_STACKWALK)
-    // Delete the LUL object if it actually got created.
-    lul::LUL* lul = gPS->LUL(lock);
-    if (lul) {
-      delete lul;
-      gPS->SetLUL(lock, nullptr);
-    }
-#endif
-
-    delete gPS;
-    gPS = nullptr;
-
-    // We just destroyed gPS and the ThreadInfos it contains, so it is safe to
-    // delete the PseudoStack. tlsPseudoStack is certain to still be the owner
-    // of its PseudoStack because the main thread is never put in a "pending
-    // delete" state.
-    delete tlsPseudoStack.get();
-    tlsPseudoStack.set(nullptr);
+    // We just destroyed CorePS and the ThreadInfos it contains, so we can
+    // clear this thread's TLSInfo.
+    TLSInfo::SetInfo(lock, nullptr);
 
 #ifdef MOZ_TASK_TRACER
     mozilla::tasktracer::ShutdownTaskTracer();
@@ -1962,248 +2181,130 @@ profiler_shutdown()
     NotifyObservers("profiler-stopped");
     delete samplerThread;
   }
-
-  LOG("END   profiler_shutdown");
 }
 
-mozilla::UniquePtr<char[]>
+UniquePtr<char[]>
 profiler_get_profile(double aSinceTime)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  LOG("profiler_get_profile");
 
-  PS::AutoLock lock(gPSMutex);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  if (!gPS->IsActive(lock)) {
-    return nullptr;
-  }
-
-  return ToJSON(lock, aSinceTime);
-}
-
-JSObject*
-profiler_get_profile_jsobject(JSContext *aCx, double aSinceTime)
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  // |val| must outlive |lock| to avoid a GC hazard.
-  JS::RootedValue val(aCx);
-  UniquePtr<char[]> buf = nullptr;
-
+  SpliceableChunkedJSONWriter b;
+  b.Start(SpliceableJSONWriter::SingleLineStyle);
   {
-    PS::AutoLock lock(gPSMutex);
-
-    if (!gPS->IsActive(lock)) {
+    if (!profiler_stream_json_for_this_process(b, aSinceTime)) {
       return nullptr;
     }
 
-    buf = ToJSON(lock, aSinceTime);
+    // Don't include profiles from other processes because this is a
+    // synchronous function.
+    b.StartArrayProperty("processes");
+    b.EndArray();
   }
+  b.End();
 
-  NS_ConvertUTF8toUTF16 js_string(nsDependentCString(buf.get()));
-  auto buf16 = static_cast<const char16_t*>(js_string.get());
-  MOZ_ALWAYS_TRUE(JS_ParseJSON(aCx, buf16, js_string.Length(), &val));
-
-  return &val.toObject();
+  return b.WriteFunc()->CopyData();
 }
 
 void
-profiler_get_profile_jsobject_async(double aSinceTime,
-                                    mozilla::dom::Promise* aPromise)
+profiler_get_start_params(int* aEntries, double* aInterval, uint32_t* aFeatures,
+                          mozilla::Vector<const char*>* aFilters)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
-
-  if (!gPS->IsActive(lock)) {
-    return;
-  }
-
-  gPS->Gatherer(lock)->Start(lock, aSinceTime, aPromise);
-}
-
-void
-profiler_save_profile_to_file_async(double aSinceTime, const char* aFileName)
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  nsCString filename(aFileName);
-  NS_DispatchToMainThread(NS_NewRunnableFunction([=] () {
-
-    PS::AutoLock lock(gPSMutex);
-
-    // It's conceivable that profiler_stop() or profiler_shutdown() was called
-    // between the dispatch and running of this runnable, so check for those.
-    if (!gPS || !gPS->IsActive(lock)) {
-      return;
-    }
-
-    gPS->Gatherer(lock)->Start(lock, aSinceTime, filename);
-  }));
-}
-
-void
-profiler_get_start_params(int* aEntries, double* aInterval,
-                          mozilla::Vector<const char*>* aFilters,
-                          mozilla::Vector<const char*>* aFeatures)
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   if (NS_WARN_IF(!aEntries) || NS_WARN_IF(!aInterval) ||
-      NS_WARN_IF(!aFilters) || NS_WARN_IF(!aFeatures)) {
+      NS_WARN_IF(!aFeatures) || NS_WARN_IF(!aFilters)) {
     return;
   }
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  *aEntries = gPS->Entries(lock);
-  *aInterval = gPS->Interval(lock);
-
-  const Vector<std::string>& threadNameFilters = gPS->ThreadNameFilters(lock);
-  MOZ_ALWAYS_TRUE(aFilters->resize(threadNameFilters.length()));
-  for (uint32_t i = 0; i < threadNameFilters.length(); ++i) {
-    (*aFilters)[i] = threadNameFilters[i].c_str();
-  }
-
-  const Vector<std::string>& features = gPS->Features(lock);
-  MOZ_ALWAYS_TRUE(aFeatures->resize(features.length()));
-  for (size_t i = 0; i < features.length(); ++i) {
-    (*aFeatures)[i] = features[i].c_str();
-  }
-}
-
-void
-profiler_will_gather_OOP_profile()
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  // This function is called once per subprocess in response to the observation
-  // of a "profile-subprocess-gather" notification. That notification
-  // originates from ProfileGatherer::Start2(). The observers receive it and
-  // immediately call this function, all while Start2() holds gPSMutex locked.
-  // This is non-trivial, so we assert that gPSMutex is locked as expected...
-  gPSMutex.AssertCurrentThreadOwns();
-
-  // ...therefore we don't need to lock gPSMutex. But we need a PS::AutoLock to
-  // access gPS, so we make a fake one. This is gross but it's hard to get the
-  // "profile-subprocess-gather" observers to call back here any other way
-  // without exposing ProfileGatherer, which causes other difficulties.
-  static PS::Mutex sFakeMutex;
-  PS::AutoLock fakeLock(sFakeMutex);
-
-  MOZ_RELEASE_ASSERT(gPS->IsActive(fakeLock));
-
-  gPS->Gatherer(fakeLock)->WillGatherOOPProfile();
-}
-
-void
-profiler_gathered_OOP_profile()
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
-
-  if (!gPS->IsActive(lock)) {
+  if (!ActivePS::Exists(lock)) {
+    *aEntries = 0;
+    *aInterval = 0;
+    *aFeatures = 0;
+    aFilters->clear();
     return;
   }
 
-  gPS->Gatherer(lock)->GatheredOOPProfile(lock);
-}
+  *aEntries = ActivePS::Entries(lock);
+  *aInterval = ActivePS::Interval(lock);
+  *aFeatures = ActivePS::Features(lock);
 
-void
-profiler_OOP_exit_profile(const nsCString& aProfile)
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
-
-  if (!gPS->IsActive(lock)) {
-    return;
+  const Vector<std::string>& filters = ActivePS::Filters(lock);
+  MOZ_ALWAYS_TRUE(aFilters->resize(filters.length()));
+  for (uint32_t i = 0; i < filters.length(); ++i) {
+    (*aFilters)[i] = filters[i].c_str();
   }
-
-  gPS->Gatherer(lock)->OOPExitProfile(aProfile);
 }
 
 static void
-locked_profiler_save_profile_to_file(PS::LockRef aLock, const char* aFilename)
+locked_profiler_save_profile_to_file(PSLockRef aLock, const char* aFilename)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS && gPS->IsActive(aLock));
+  LOG("locked_profiler_save_profile_to_file(%s)", aFilename);
+
+  MOZ_RELEASE_ASSERT(CorePS::Exists() && ActivePS::Exists(aLock));
 
   std::ofstream stream;
   stream.open(aFilename);
   if (stream.is_open()) {
     SpliceableJSONWriter w(mozilla::MakeUnique<OStreamJSONWriteFunc>(stream));
-    StreamJSON(aLock, w, /* sinceTime */ 0);
+    w.Start(SpliceableJSONWriter::SingleLineStyle);
+    {
+      locked_profiler_stream_json_for_this_process(aLock, w, /* sinceTime */ 0);
+
+      // Don't include profiles from other processes because this is a
+      // synchronous function.
+      w.StartArrayProperty("processes");
+      w.EndArray();
+    }
+    w.End();
+
     stream.close();
-    LOGF("locked_profiler_save_profile_to_file: Saved to %s", aFilename);
-  } else {
-    LOG ("locked_profiler_save_profile_to_file: Failed to open file");
   }
 }
 
 void
 profiler_save_profile_to_file(const char* aFilename)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  LOG("profiler_save_profile_to_file(%s)", aFilename);
 
-  PS::AutoLock lock(gPSMutex);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  if (!gPS->IsActive(lock)) {
+  PSAutoLock lock(gPSMutex);
+
+  if (!ActivePS::Exists(lock)) {
     return;
   }
 
   locked_profiler_save_profile_to_file(lock, aFilename);
 }
 
-const char**
-profiler_get_features()
+uint32_t
+profiler_get_available_features()
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  static const char* features[] = {
-#if defined(MOZ_PROFILING) && defined(HAVE_NATIVE_UNWIND)
-    // Walk the C++ stack.
-    "stackwalk",
+  uint32_t features = 0;
+
+  #define ADD_FEATURE(n_, str_, Name_) ProfilerFeature::Set##Name_(features);
+
+  // Add all the possible features.
+  PROFILER_FOR_EACH_FEATURE(ADD_FEATURE)
+
+  #undef ADD_FEATURE
+
+  // Now remove features not supported on this platform/configuration.
+#if !defined(GP_OS_android)
+  ProfilerFeature::ClearJava(features);
 #endif
-    // Include the C++ leaf node if not stackwalking. DevTools
-    // profiler doesn't want the native addresses.
-    "leaf",
-    // Profile Java code (Android only).
-    "java",
-    // Tell the JS engine to emit pseudostack entries in the prologue/epilogue.
-    "js",
-    // GPU Profiling (may not be supported by the GL)
-    "gpu",
-    // Profile the registered secondary threads.
-    "threads",
-    // Do not include user-identifiable information
-    "privacy",
-    // Dump the layer tree with the textures.
-    "layersdump",
-    // Dump the display list with the textures.
-    "displaylistdump",
-    // Add main thread I/O to the profile
-    "mainthreadio",
-    // Add RSS collection
-    "memory",
-    // Restyle profiling.
-    "restyle",
-#ifdef MOZ_TASK_TRACER
-    // Start profiling with feature TaskTracer.
-    "tasktracer",
+#if !defined(HAVE_NATIVE_UNWIND)
+  ProfilerFeature::ClearStackWalk(features);
 #endif
-    nullptr
-  };
+#if !defined(MOZ_TASK_TRACER)
+  ProfilerFeature::ClearTaskTracer(features);
+#endif
 
   return features;
 }
@@ -2216,199 +2317,116 @@ profiler_get_buffer_info_helper(uint32_t* aCurrentPosition,
   // This function is called by profiler_get_buffer_info(), which has already
   // zeroed the outparams.
 
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  if (!gPS->IsActive(lock)) {
+  if (!ActivePS::Exists(lock)) {
     return;
   }
 
-  *aCurrentPosition = gPS->Buffer(lock)->mWritePos;
-  *aEntries = gPS->Entries(lock);
-  *aGeneration = gPS->Buffer(lock)->mGeneration;
-}
-
-static bool
-hasFeature(const char** aFeatures, uint32_t aFeatureCount, const char* aFeature)
-{
-  for (size_t i = 0; i < aFeatureCount; i++) {
-    if (strcmp(aFeatures[i], aFeature) == 0) {
-      return true;
-    }
-  }
-  return false;
+  *aCurrentPosition = ActivePS::Buffer(lock)->mWritePos;
+  *aEntries = ActivePS::Entries(lock);
+  *aGeneration = ActivePS::Buffer(lock)->mGeneration;
 }
 
 static void
-locked_profiler_start(PS::LockRef aLock, int aEntries, double aInterval,
-                      const char** aFeatures, uint32_t aFeatureCount,
-                      const char** aThreadNameFilters, uint32_t aFilterCount)
+locked_profiler_start(PSLockRef aLock, int aEntries, double aInterval,
+                      uint32_t aFeatures,
+                      const char** aFilters, uint32_t aFilterCount)
 {
-  LOG("BEGIN locked_profiler_start");
+  if (LOG_TEST) {
+    LOG("locked_profiler_start");
+    LOG("- entries  = %d", aEntries);
+    LOG("- interval = %.2f", aInterval);
 
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS && !gPS->IsActive(aLock));
+    #define LOG_FEATURE(n_, str_, Name_) \
+      if (ProfilerFeature::Has##Name_(aFeatures)) { \
+        LOG("- feature  = %s", str_); \
+      }
 
-  bool ignore;
-  gPS->SetStartTime(aLock, mozilla::TimeStamp::ProcessCreation(ignore));
+    PROFILER_FOR_EACH_FEATURE(LOG_FEATURE)
 
-  // Start with the default value. Then override with the passed-in value, if
-  // reasonable. Then override with the env var value, if reasonable.
-  int entries = PROFILE_DEFAULT_ENTRIES;
-  if (aEntries > 0) {
-    entries = aEntries;
-  }
-  if (gPS->EnvVarEntries(aLock) > 0) {
-    entries = gPS->EnvVarEntries(aLock);
-  }
-  gPS->SetEntries(aLock, entries);
+    #undef LOG_FEATURE
 
-  // Ditto.
-  double interval = PROFILE_DEFAULT_INTERVAL;
-  if (aInterval > 0) {
-    interval = aInterval;
-  }
-  if (gPS->EnvVarInterval(aLock) > 0) {
-    interval = gPS->EnvVarInterval(aLock);
-  }
-  gPS->SetInterval(aLock, interval);
-
-  // Deep copy aFeatures. Must precede the MaybeSetProfile() call below.
-  Vector<std::string>& features = gPS->Features(aLock);
-  MOZ_ALWAYS_TRUE(features.resize(aFeatureCount));
-  for (uint32_t i = 0; i < aFeatureCount; ++i) {
-    features[i] = aFeatures[i];
+    for (uint32_t i = 0; i < aFilterCount; i++) {
+      LOG("- threads  = %s", aFilters[i]);
+    }
   }
 
-  // Deep copy aThreadNameFilters. Must precede the MaybeSetProfile() call
-  // below.
-  Vector<std::string>& threadNameFilters = gPS->ThreadNameFilters(aLock);
-  MOZ_ALWAYS_TRUE(threadNameFilters.resize(aFilterCount));
-  for (uint32_t i = 0; i < aFilterCount; ++i) {
-    threadNameFilters[i] = aThreadNameFilters[i];
-  }
+  MOZ_RELEASE_ASSERT(CorePS::Exists() && !ActivePS::Exists(aLock));
 
-#define HAS_FEATURE(feature) hasFeature(aFeatures, aFeatureCount, feature)
+  // Fall back to the default values if the passed-in values are unreasonable.
+  int entries = aEntries > 0 ? aEntries : PROFILER_DEFAULT_ENTRIES;
+  double interval = aInterval > 0 ? aInterval : PROFILER_DEFAULT_INTERVAL;
 
-  gPS->SetFeatureDisplayListDump(aLock, HAS_FEATURE("displaylistdump"));
-  gPS->SetFeatureGPU(aLock, HAS_FEATURE("gpu"));
-#if defined(PROFILE_JAVA)
-  gPS->SetFeatureJava(aLock, mozilla::jni::IsFennec() && HAS_FEATURE("java"));
-#endif
-  bool featureJS = HAS_FEATURE("js");
-  gPS->SetFeatureJS(aLock, featureJS);
-  gPS->SetFeatureLayersDump(aLock, HAS_FEATURE("layersdump"));
-  gPS->SetFeatureLeaf(aLock, HAS_FEATURE("leaf"));
-  bool featureMainThreadIO = HAS_FEATURE("mainthreadio");
-  gPS->SetFeatureMemory(aLock, HAS_FEATURE("memory"));
-  gPS->SetFeaturePrivacy(aLock, HAS_FEATURE("privacy"));
-  gPS->SetFeatureRestyle(aLock, HAS_FEATURE("restyle"));
-  gPS->SetFeatureStackWalk(aLock, HAS_FEATURE("stackwalk"));
-#ifdef MOZ_TASK_TRACER
-  bool featureTaskTracer = HAS_FEATURE("tasktracer");
-  gPS->SetFeatureTaskTracer(aLock, featureTaskTracer);
-#endif
-  // Profile non-main threads if we have a filter, because users sometimes ask
-  // to filter by a list of threads but forget to explicitly request.
-  // Must precede the MaybeSetProfile() call below.
-  gPS->SetFeatureThreads(aLock, HAS_FEATURE("threads") || aFilterCount > 0);
-
-#undef HAS_FEATURE
-
-  gPS->SetBuffer(aLock, new ProfileBuffer(entries));
-
-  gPS->SetGatherer(aLock, new mozilla::ProfileGatherer());
+  ActivePS::Create(aLock, entries, interval, aFeatures, aFilters, aFilterCount);
 
   // Set up profiling for each registered thread, if appropriate.
-  const PS::ThreadVector& threads = gPS->Threads(aLock);
-  for (uint32_t i = 0; i < threads.size(); i++) {
-    ThreadInfo* info = threads.at(i);
+  Thread::tid_t tid = Thread::GetCurrentId();
+  const CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(aLock);
+  for (uint32_t i = 0; i < liveThreads.size(); i++) {
+    ThreadInfo* info = liveThreads.at(i);
 
-    MaybeSetProfile(aLock, info);
-
-    if (info->HasProfile() && !info->IsPendingDelete()) {
-      info->Stack()->reinitializeOnResume();
-
-      if (featureJS) {
-        info->Stack()->startJSSampling();
+    if (ActivePS::ShouldProfileThread(aLock, info)) {
+      info->StartProfiling();
+      if (ActivePS::FeatureJS(aLock)) {
+        info->StartJSSampling();
+        if (info->ThreadId() == tid) {
+          // We can manually poll the current thread so it starts sampling
+          // immediately.
+          info->PollJSSampling();
+        }
       }
     }
   }
 
-  if (featureJS) {
-    // We just called startJSSampling() on all relevant threads. We can also
-    // manually poll the current thread so it starts sampling immediately.
-    if (PseudoStack* stack = tlsPseudoStack.get()) {
-      stack->pollJSSampling();
-    }
-  }
+  // Dead ThreadInfos are deleted in profiler_stop(), and dead ThreadInfos
+  // aren't saved when the profiler is inactive. Therefore the dead threads
+  // vector should be empty here.
+  MOZ_RELEASE_ASSERT(CorePS::DeadThreads(aLock).empty());
 
 #ifdef MOZ_TASK_TRACER
-  if (featureTaskTracer) {
+  if (ActivePS::FeatureTaskTracer(aLock)) {
     mozilla::tasktracer::StartLogging();
   }
 #endif
 
-#if defined(PROFILE_JAVA)
-  if (gPS->FeatureJava(aLock)) {
+#if defined(GP_OS_android)
+  if (ActivePS::FeatureJava(aLock)) {
     int javaInterval = interval;
-    // Java sampling doesn't accuratly keep up with 1ms sampling
+    // Java sampling doesn't accurately keep up with 1ms sampling.
     if (javaInterval < 10) {
       javaInterval = 10;
     }
     mozilla::java::GeckoJavaSampler::Start(javaInterval, 1000);
   }
 #endif
-
-  // Must precede the PS::ActivityGeneration() call below.
-  PS::SetActive(aLock);
-
-  gPS->SetIsPaused(aLock, false);
-
-  // This creates the sampler thread. It doesn't start sampling immediately
-  // because the main loop within Run() is blocked until this function's caller
-  // unlocks gPSMutex.
-  gPS->SetSamplerThread(aLock, new SamplerThread(aLock,
-                                                 PS::ActivityGeneration(aLock),
-                                                 interval));
-
-  if (featureMainThreadIO) {
-    auto interposeObserver = new mozilla::ProfilerIOInterposeObserver();
-    gPS->SetInterposeObserver(aLock, interposeObserver);
-    mozilla::IOInterposer::Register(mozilla::IOInterposeObserver::OpAll,
-                                    interposeObserver);
-  }
-
-  LOG("END   locked_profiler_start");
 }
 
 void
-profiler_start(int aEntries, double aInterval,
-               const char** aFeatures, uint32_t aFeatureCount,
-               const char** aThreadNameFilters, uint32_t aFilterCount)
+profiler_start(int aEntries, double aInterval, uint32_t aFeatures,
+               const char** aFilters, uint32_t aFilterCount)
 {
-  LOG("BEGIN profiler_start");
+  LOG("profiler_start");
 
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   SamplerThread* samplerThread = nullptr;
   {
-    PS::AutoLock lock(gPSMutex);
+    PSAutoLock lock(gPSMutex);
 
     // Initialize if necessary.
-    if (!gPS) {
+    if (!CorePS::Exists()) {
       profiler_init(nullptr);
     }
 
     // Reset the current state if the profiler is running.
-    if (gPS->IsActive(lock)) {
+    if (ActivePS::Exists(lock)) {
       samplerThread = locked_profiler_stop(lock);
     }
 
-    locked_profiler_start(lock, aEntries, aInterval, aFeatures, aFeatureCount,
-                          aThreadNameFilters, aFilterCount);
+    locked_profiler_start(lock, aEntries, aInterval, aFeatures,
+                          aFilters, aFilterCount);
   }
 
   // We do these operations with gPSMutex unlocked. The comments in
@@ -2417,95 +2435,53 @@ profiler_start(int aEntries, double aInterval,
     NotifyObservers("profiler-stopped");
     delete samplerThread;
   }
-  NotifyProfilerStarted(aEntries, aInterval, aFeatures, aFeatureCount,
-                        aThreadNameFilters, aFilterCount);
-
-  LOG("END   profiler_start");
+  NotifyProfilerStarted(aEntries, aInterval, aFeatures,
+                        aFilters, aFilterCount);
 }
 
 static MOZ_MUST_USE SamplerThread*
-locked_profiler_stop(PS::LockRef aLock)
+locked_profiler_stop(PSLockRef aLock)
 {
-  LOG("BEGIN locked_profiler_stop");
+  LOG("locked_profiler_stop");
 
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS && gPS->IsActive(aLock));
-
-  // We clear things in roughly reverse order to their setting in
-  // locked_profiler_start().
-
-  mozilla::IOInterposer::Unregister(mozilla::IOInterposeObserver::OpAll,
-                                    gPS->InterposeObserver(aLock));
-  gPS->SetInterposeObserver(aLock, nullptr);
-
-  // The Stop() call doesn't actually stop Run(); that happens in this
-  // function's caller when the sampler thread is destroyed. Stop() just gives
-  // the SamplerThread a chance to do some cleanup with gPSMutex locked.
-  SamplerThread* samplerThread = gPS->SamplerThread(aLock);
-  samplerThread->Stop(aLock);
-  gPS->SetSamplerThread(aLock, nullptr);
-
-  gPS->SetIsPaused(aLock, false);
-
-  gPS->SetInactive(aLock);
+  MOZ_RELEASE_ASSERT(CorePS::Exists() && ActivePS::Exists(aLock));
 
 #ifdef MOZ_TASK_TRACER
-  if (gPS->FeatureTaskTracer(aLock)) {
+  if (ActivePS::FeatureTaskTracer(aLock)) {
     mozilla::tasktracer::StopLogging();
   }
 #endif
 
-  PS::ThreadVector& threads = gPS->Threads(aLock);
-  for (uint32_t i = 0; i < threads.size(); i++) {
-    ThreadInfo* info = threads.at(i);
-    if (info->IsPendingDelete()) {
-      // We've stopped profiling. Destroy ThreadInfo for dead threads.
-      delete info;
-      threads.erase(threads.begin() + i);
-      i--;
-    } else if (info->HasProfile() && gPS->FeatureJS(aLock)) {
-      // Stop JS sampling live threads.
-      info->Stack()->stopJSSampling();
+  // Stop sampling live threads.
+  Thread::tid_t tid = Thread::GetCurrentId();
+  CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(aLock);
+  for (uint32_t i = 0; i < liveThreads.size(); i++) {
+    ThreadInfo* info = liveThreads.at(i);
+    if (info->IsBeingProfiled()) {
+      if (ActivePS::FeatureJS(aLock)) {
+        info->StopJSSampling();
+        if (info->ThreadId() == tid) {
+          // We can manually poll the current thread so it stops profiling
+          // immediately.
+          info->PollJSSampling();
+        }
+      }
+      info->StopProfiling();
     }
   }
 
-  if (gPS->FeatureJS(aLock)) {
-    // We just called stopJSSampling() on all relevant threads. We can also
-    // manually poll the current thread so it stops profiling immediately.
-    if (PseudoStack* stack = tlsPseudoStack.get()) {
-      stack->pollJSSampling();
-    }
+  // This is where we destroy the ThreadInfos for all dead threads.
+  CorePS::ThreadVector& deadThreads = CorePS::DeadThreads(aLock);
+  while (deadThreads.size() > 0) {
+    delete deadThreads.back();
+    deadThreads.pop_back();
   }
 
-  // Cancel any in-flight async profile gathering requests.
-  gPS->Gatherer(aLock)->Cancel();
-  gPS->SetGatherer(aLock, nullptr);
-
-  delete gPS->Buffer(aLock);
-  gPS->SetBuffer(aLock, nullptr);
-
-  gPS->SetFeatureDisplayListDump(aLock, false);
-  gPS->SetFeatureGPU(aLock, false);
-  gPS->SetFeatureJava(aLock, false);
-  gPS->SetFeatureJS(aLock, false);
-  gPS->SetFeatureLayersDump(aLock, false);
-  gPS->SetFeatureLeaf(aLock, false);
-  gPS->SetFeatureMemory(aLock, false);
-  gPS->SetFeaturePrivacy(aLock, false);
-  gPS->SetFeatureRestyle(aLock, false);
-  gPS->SetFeatureStackWalk(aLock, false);
-  gPS->SetFeatureTaskTracer(aLock, false);
-  gPS->SetFeatureThreads(aLock, false);
-
-  gPS->ThreadNameFilters(aLock).clear();
-
-  gPS->Features(aLock).clear();
-
-  gPS->SetInterval(aLock, 0.0);
-
-  gPS->SetEntries(aLock, 0);
-
-  LOG("END   locked_profiler_stop");
+  // The Stop() call doesn't actually stop Run(); that happens in this
+  // function's caller when the sampler thread is destroyed. Stop() just gives
+  // the SamplerThread a chance to do some cleanup with gPSMutex locked.
+  SamplerThread* samplerThread = ActivePS::Destroy(aLock);
+  samplerThread->Stop(aLock);
 
   return samplerThread;
 }
@@ -2513,17 +2489,15 @@ locked_profiler_stop(PS::LockRef aLock)
 void
 profiler_stop()
 {
-  LOG("BEGIN profiler_stop");
+  LOG("profiler_stop");
 
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   SamplerThread* samplerThread;
   {
-    PS::AutoLock lock(gPSMutex);
+    PSAutoLock lock(gPSMutex);
 
-    if (!gPS->IsActive(lock)) {
-      LOG("END   profiler_stop: inactive");
+    if (!ActivePS::Exists(lock)) {
       return;
     }
 
@@ -2545,39 +2519,37 @@ profiler_stop()
   // in a way that's safe with respect to other gPSMutex-locking operations
   // that may have occurred in the meantime.
   delete samplerThread;
-
-  LOG("END   profiler_stop");
 }
 
 bool
 profiler_is_paused()
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  if (!gPS->IsActive(lock)) {
+  if (!ActivePS::Exists(lock)) {
     return false;
   }
 
-  return gPS->IsPaused(lock);
+  return ActivePS::IsPaused(lock);
 }
 
 void
 profiler_pause()
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  LOG("profiler_pause");
+
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   {
-    PS::AutoLock lock(gPSMutex);
+    PSAutoLock lock(gPSMutex);
 
-    if (!gPS->IsActive(lock)) {
+    if (!ActivePS::Exists(lock)) {
       return;
     }
 
-    gPS->SetIsPaused(lock, true);
+    ActivePS::SetIsPaused(lock, true);
   }
 
   // gPSMutex must be unlocked when we notify, to avoid potential deadlocks.
@@ -2587,17 +2559,18 @@ profiler_pause()
 void
 profiler_resume()
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  LOG("profiler_resume");
 
-  PS::AutoLock lock(gPSMutex);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   {
-    if (!gPS->IsActive(lock)) {
+    PSAutoLock lock(gPSMutex);
+
+    if (!ActivePS::Exists(lock)) {
       return;
     }
 
-    gPS->SetIsPaused(lock, false);
+    ActivePS::SetIsPaused(lock, false);
   }
 
   // gPSMutex must be unlocked when we notify, to avoid potential deadlocks.
@@ -2605,35 +2578,19 @@ profiler_resume()
 }
 
 bool
-profiler_feature_active(const char* aName)
+profiler_feature_active(uint32_t aFeature)
 {
   // This function runs both on and off the main thread.
 
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  if (!gPS->IsActive(lock)) {
+  if (!ActivePS::Exists(lock)) {
     return false;
   }
 
-  if (strcmp(aName, "displaylistdump") == 0) {
-    return gPS->FeatureDisplayListDump(lock);
-  }
-
-  if (strcmp(aName, "gpu") == 0) {
-    return gPS->FeatureGPU(lock);
-  }
-
-  if (strcmp(aName, "layersdump") == 0) {
-    return gPS->FeatureLayersDump(lock);
-  }
-
-  if (strcmp(aName, "restyle") == 0) {
-    return gPS->FeatureRestyle(lock);
-  }
-
-  return false;
+  return !!(ActivePS::Features(lock) & aFeature);
 }
 
 bool
@@ -2641,31 +2598,22 @@ profiler_is_active()
 {
   // This function runs both on and off the main thread.
 
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  return gPS->IsActive(lock);
-}
-
-void
-profiler_set_frame_number(int aFrameNumber)
-{
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
-
-  gPS->SetFrameNumber(lock, aFrameNumber);
+  return ActivePS::Exists(lock);
 }
 
 void
 profiler_register_thread(const char* aName, void* aGuessStackTop)
 {
-  MOZ_RELEASE_ASSERT(!NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  DEBUG_LOG("profiler_register_thread(%s)", aName);
 
-  PS::AutoLock lock(gPSMutex);
+  MOZ_RELEASE_ASSERT(!NS_IsMainThread());
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
+
+  PSAutoLock lock(gPSMutex);
 
   void* stackTop = GetStackTop(aGuessStackTop);
   locked_register_thread(lock, aName, stackTop);
@@ -2675,40 +2623,41 @@ void
 profiler_unregister_thread()
 {
   MOZ_RELEASE_ASSERT(!NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  Thread::tid_t id = Thread::GetCurrentId();
-
-  bool wasPseudoStackTransferred = false;
-
-  PS::ThreadVector& threads = gPS->Threads(lock);
-  for (uint32_t i = 0; i < threads.size(); i++) {
-    ThreadInfo* info = threads.at(i);
-    if (info->ThreadId() == id && !info->IsPendingDelete()) {
-      if (gPS->IsActive(lock)) {
-        // We still want to show the results of this thread if you save the
-        // profile shortly after a thread is terminated, which requires
-        // transferring ownership of the PseudoStack to |info|. For now we will
-        // defer the delete to profile stop.
-        info->SetPendingDelete();
-        wasPseudoStackTransferred = true;
-      } else {
-        delete info;
-        threads.erase(threads.begin() + i);
-      }
-      break;
-    }
-  }
-
-  // We don't call PseudoStack::stopJSSampling() here; there's no point doing
+  // We don't call ThreadInfo::StopJSSampling() here; there's no point doing
   // that for a JS thread that is in the process of disappearing.
 
-  if (!wasPseudoStackTransferred) {
-    delete tlsPseudoStack.get();
+  int i;
+  ThreadInfo* info = FindLiveThreadInfo(lock, &i);
+  MOZ_RELEASE_ASSERT(info == TLSInfo::Info(lock));
+  if (info) {
+    DEBUG_LOG("profiler_unregister_thread: %s", info->Name());
+    if (ActivePS::Exists(lock) && info->IsBeingProfiled()) {
+      CorePS::DeadThreads(lock).push_back(info);
+    } else {
+      delete info;
+    }
+    CorePS::ThreadVector& liveThreads = CorePS::LiveThreads(lock);
+    liveThreads.erase(liveThreads.begin() + i);
+
+    // Whether or not we just destroyed the ThreadInfo or transferred it to the
+    // dead thread vector, we no longer need to access it via TLS.
+    TLSInfo::SetInfo(lock, nullptr);
+
+  } else {
+    // There are two ways FindLiveThreadInfo() might have failed.
+    //
+    // - TLSInfo::Init() failed in locked_register_thread().
+    //
+    // - We've already called profiler_unregister_thread() for this thread.
+    //   (Whether or not it should, this does happen in practice.)
+    //
+    // Either way, TLSInfo should be empty.
+    MOZ_RELEASE_ASSERT(!TLSInfo::Info(lock));
   }
-  tlsPseudoStack.set(nullptr);
 }
 
 void
@@ -2716,13 +2665,14 @@ profiler_thread_sleep()
 {
   // This function runs both on and off the main thread.
 
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PseudoStack *stack = tlsPseudoStack.get();
-  if (!stack) {
+  RacyThreadInfo* racyInfo = TLSInfo::RacyInfo();
+  if (!racyInfo) {
     return;
   }
-  stack->setSleeping();
+
+  racyInfo->SetSleeping();
 }
 
 void
@@ -2730,101 +2680,86 @@ profiler_thread_wake()
 {
   // This function runs both on and off the main thread.
 
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PseudoStack *stack = tlsPseudoStack.get();
-  if (!stack) {
+  RacyThreadInfo* racyInfo = TLSInfo::RacyInfo();
+  if (!racyInfo) {
     return;
   }
-  stack->setAwake();
+
+  racyInfo->SetAwake();
 }
 
 bool
 profiler_thread_is_sleeping()
 {
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PseudoStack *stack = tlsPseudoStack.get();
-  if (!stack) {
+  RacyThreadInfo* racyInfo = TLSInfo::RacyInfo();
+  if (!racyInfo) {
     return false;
   }
-  return stack->isSleeping();
+  return racyInfo->IsSleeping();
 }
 
 void
 profiler_js_interrupt_callback()
 {
-  // This function runs both on and off the main thread, on JS threads being
-  // sampled.
+  // This function runs on JS threads being sampled.
 
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PseudoStack *stack = tlsPseudoStack.get();
-  if (!stack) {
+  PSAutoLock lock(gPSMutex);
+
+  ThreadInfo* info = TLSInfo::Info(lock);
+  if (!info) {
     return;
   }
 
-  stack->pollJSSampling();
+  info->PollJSSampling();
 }
 
 double
 profiler_time()
 {
-  // This function runs both on and off the main thread.
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
   mozilla::TimeDuration delta =
-    mozilla::TimeStamp::Now() - gPS->StartTime(lock);
+    mozilla::TimeStamp::Now() - CorePS::ProcessStartTime(lock);
   return delta.ToMilliseconds();
-}
-
-bool
-profiler_is_active_and_not_in_privacy_mode()
-{
-  // This function runs both on and off the main thread.
-
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
-
-  return gPS->IsActive(lock) && !gPS->FeaturePrivacy(lock);
 }
 
 UniqueProfilerBacktrace
 profiler_get_backtrace()
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
-  if (!gPS->IsActive(lock) || gPS->FeaturePrivacy(lock)) {
+  if (!ActivePS::Exists(lock) || ActivePS::FeaturePrivacy(lock)) {
     return nullptr;
   }
 
-  PseudoStack* stack = tlsPseudoStack.get();
-  if (!stack) {
-    MOZ_ASSERT(stack);
+  ThreadInfo* info = TLSInfo::Info(lock);
+  if (!info) {
+    MOZ_ASSERT(info);
     return nullptr;
   }
+
   Thread::tid_t tid = Thread::GetCurrentId();
 
-  ProfileBuffer* buffer = new ProfileBuffer(GET_BACKTRACE_DEFAULT_ENTRIES);
-  ThreadInfo* threadInfo =
-    new ThreadInfo("SyncProfile", tid, NS_IsMainThread(), WrapNotNull(stack),
-                   /* stackTop */ nullptr);
-  threadInfo->SetHasProfile();
+  ProfileBuffer* buffer = new ProfileBuffer(PROFILER_GET_BACKTRACE_ENTRIES);
 
-  TickSample sample;
-  sample.threadInfo = threadInfo;
+  UniquePlatformData platformData = AllocPlatformData(tid);
+
+  TickSample sample(info->RacyInfo(), info->mContext, platformData.get());
 
 #if defined(HAVE_NATIVE_UNWIND)
 #if defined(GP_OS_windows) || defined(GP_OS_linux) || defined(GP_OS_android)
-  tickcontext_t context;
+  tick_context_t context;
   sample.PopulateContext(&context);
 #elif defined(GP_OS_darwin)
   sample.PopulateContext(nullptr);
@@ -2833,12 +2768,10 @@ profiler_get_backtrace()
 #endif
 #endif
 
-  sample.isSamplingCurrentThread = true;
-  sample.timestamp = mozilla::TimeStamp::Now();
+  Tick(lock, buffer, sample);
 
-  Tick(lock, buffer, &sample);
-
-  return UniqueProfilerBacktrace(new ProfilerBacktrace(buffer, threadInfo));
+  return UniqueProfilerBacktrace(
+    new ProfilerBacktrace("SyncProfile", tid, buffer));
 }
 
 void
@@ -2853,68 +2786,92 @@ ProfilerBacktraceDestructor::operator()(ProfilerBacktrace* aBacktrace)
 void
 profiler_get_backtrace_noalloc(char *output, size_t outputSize)
 {
-  MOZ_RELEASE_ASSERT(NS_IsMainThread());
-  MOZ_RELEASE_ASSERT(gPS);
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   MOZ_ASSERT(outputSize >= 2);
   char *bound = output + outputSize - 2;
   output[0] = output[1] = '\0';
-  PseudoStack *pseudoStack = tlsPseudoStack.get();
+
+  PSAutoLock lock(gPSMutex);
+
+  if (!ActivePS::Exists(lock)) {
+    return;
+  }
+
+  PseudoStack* pseudoStack = TLSInfo::Stack();
   if (!pseudoStack) {
     return;
   }
 
-  volatile js::ProfileEntry *pseudoFrames = pseudoStack->mStack;
+  bool includeDynamicString = !ActivePS::FeaturePrivacy(lock);
+
+  volatile js::ProfileEntry* pseudoFrames = pseudoStack->mStack;
   uint32_t pseudoCount = pseudoStack->stackSize();
 
   for (uint32_t i = 0; i < pseudoCount; i++) {
-    size_t len = strlen(pseudoFrames[i].label());
-    if (output + len >= bound)
-      break;
-    strcpy(output, pseudoFrames[i].label());
-    output += len;
+    const char* label = pseudoFrames[i].label();
+    const char* dynamicString =
+      includeDynamicString ? pseudoFrames[i].getDynamicString() : nullptr;
+    size_t labelLength = strlen(label);
+    if (dynamicString) {
+      // Put the label, a space, and the dynamic string into output.
+      size_t dynamicStringLength = strlen(dynamicString);
+      if (output + labelLength + 1 + dynamicStringLength >= bound) {
+        break;
+      }
+      strcpy(output, label);
+      output += labelLength;
+      *output++ = ' ';
+      strcpy(output, dynamicString);
+      output += dynamicStringLength;
+    } else {
+      // Only put the label into output.
+      if (output + labelLength >= bound) {
+        break;
+      }
+      strcpy(output, label);
+      output += labelLength;
+    }
     *output++ = '\0';
     *output = '\0';
   }
 }
 
 static void
-locked_profiler_add_marker(PS::LockRef aLock, const char* aMarker,
+locked_profiler_add_marker(PSLockRef aLock, const char* aMarker,
                            ProfilerMarkerPayload* aPayload)
 {
-  // This function runs both on and off the main thread.
-
-  MOZ_RELEASE_ASSERT(gPS);
-  MOZ_RELEASE_ASSERT(gPS->IsActive(aLock) && !gPS->FeaturePrivacy(aLock));
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
+  MOZ_RELEASE_ASSERT(ActivePS::Exists(aLock) &&
+                     !ActivePS::FeaturePrivacy(aLock));
 
   // aPayload must be freed if we return early.
   mozilla::UniquePtr<ProfilerMarkerPayload> payload(aPayload);
 
-  PseudoStack *stack = tlsPseudoStack.get();
-  if (!stack) {
+  RacyThreadInfo* racyInfo = TLSInfo::RacyInfo();
+  if (!racyInfo) {
     return;
   }
 
   mozilla::TimeStamp origin = (payload && !payload->GetStartTime().IsNull())
                             ? payload->GetStartTime()
                             : mozilla::TimeStamp::Now();
-  mozilla::TimeDuration delta = origin - gPS->StartTime(aLock);
-  stack->addMarker(aMarker, payload.release(), delta.ToMilliseconds());
+  mozilla::TimeDuration delta = origin - CorePS::ProcessStartTime(aLock);
+  racyInfo->AddPendingMarker(aMarker, payload.release(),
+                             delta.ToMilliseconds());
 }
 
 void
 profiler_add_marker(const char* aMarker, ProfilerMarkerPayload* aPayload)
 {
-  // This function runs both on and off the main thread.
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  MOZ_RELEASE_ASSERT(gPS);
-
-  PS::AutoLock lock(gPSMutex);
+  PSAutoLock lock(gPSMutex);
 
   // aPayload must be freed if we return early.
   mozilla::UniquePtr<ProfilerMarkerPayload> payload(aPayload);
 
-  if (!gPS->IsActive(lock) || gPS->FeaturePrivacy(lock)) {
+  if (!ActivePS::Exists(lock) || ActivePS::FeaturePrivacy(lock)) {
     return;
   }
 
@@ -2922,99 +2879,102 @@ profiler_add_marker(const char* aMarker, ProfilerMarkerPayload* aPayload)
 }
 
 void
-profiler_tracing(const char* aCategory, const char* aInfo,
-                 TracingMetadata aMetaData)
+profiler_tracing(const char* aCategory, const char* aInfo, TracingKind aKind)
 {
-  // This function runs both on and off the main thread.
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  MOZ_RELEASE_ASSERT(gPS);
+  PSAutoLock lock(gPSMutex);
 
-  PS::AutoLock lock(gPSMutex);
-
-  if (!gPS->IsActive(lock) || gPS->FeaturePrivacy(lock)) {
+  if (!ActivePS::Exists(lock) || ActivePS::FeaturePrivacy(lock)) {
     return;
   }
 
-  auto marker = new ProfilerMarkerTracing(aCategory, aMetaData);
+  auto marker = new ProfilerMarkerTracing(aCategory, aKind);
   locked_profiler_add_marker(lock, aInfo, marker);
 }
 
 void
 profiler_tracing(const char* aCategory, const char* aInfo,
-                 UniqueProfilerBacktrace aCause, TracingMetadata aMetaData)
+                 UniqueProfilerBacktrace aCause, TracingKind aKind)
 {
-  // This function runs both on and off the main thread.
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  MOZ_RELEASE_ASSERT(gPS);
+  PSAutoLock lock(gPSMutex);
 
-  PS::AutoLock lock(gPSMutex);
-
-  if (!gPS->IsActive(lock) || gPS->FeaturePrivacy(lock)) {
+  if (!ActivePS::Exists(lock) || ActivePS::FeaturePrivacy(lock)) {
     return;
   }
 
   auto marker =
-    new ProfilerMarkerTracing(aCategory, aMetaData, mozilla::Move(aCause));
+    new ProfilerMarkerTracing(aCategory, aKind, mozilla::Move(aCause));
   locked_profiler_add_marker(lock, aInfo, marker);
+}
+
+void
+profiler_log(const char* aStr)
+{
+  profiler_tracing("log", aStr);
+}
+
+PseudoStack*
+profiler_get_pseudo_stack()
+{
+  return TLSInfo::Stack();
 }
 
 void
 profiler_set_js_context(JSContext* aCx)
 {
-  // This function runs both on and off the main thread.
-
   MOZ_ASSERT(aCx);
 
-  PseudoStack* stack = tlsPseudoStack.get();
-  if (!stack) {
+  PSAutoLock lock(gPSMutex);
+
+  ThreadInfo* info = TLSInfo::Info(lock);
+  if (!info) {
     return;
   }
 
-  stack->setJSContext(aCx);
+  info->SetJSContext(aCx);
 }
 
 void
 profiler_clear_js_context()
 {
-  // This function runs both on and off the main thread.
+  MOZ_RELEASE_ASSERT(CorePS::Exists());
 
-  MOZ_RELEASE_ASSERT(gPS);
+  PSAutoLock lock(gPSMutex);
 
-  PseudoStack* stack = tlsPseudoStack.get();
-  if (!stack) {
-    return;
-  }
-
-  if (!stack->mContext) {
+  ThreadInfo* info = TLSInfo::Info(lock);
+  if (!info || !info->mContext) {
     return;
   }
 
   // On JS shut down, flush the current buffer as stringifying JIT samples
   // requires a live JSContext.
 
-  PS::AutoLock lock(gPSMutex);
-
-  if (gPS->IsActive(lock)) {
-    gPS->SetIsPaused(lock, true);
-
-    // Find the ThreadInfo corresponding to this thread, if there is one, and
-    // flush it.
-    const PS::ThreadVector& threads = gPS->Threads(lock);
-    for (size_t i = 0; i < threads.size(); i++) {
-      ThreadInfo* info = threads.at(i);
-      if (info->HasProfile() && !info->IsPendingDelete() &&
-          info->Stack() == stack) {
-        info->FlushSamplesAndMarkers(gPS->Buffer(lock), gPS->StartTime(lock));
-      }
+  if (ActivePS::Exists(lock)) {
+    // Flush this thread's ThreadInfo, if it is being profiled.
+    if (info->IsBeingProfiled()) {
+      info->FlushSamplesAndMarkers(ActivePS::Buffer(lock),
+                                   CorePS::ProcessStartTime(lock));
     }
-
-    gPS->SetIsPaused(lock, false);
   }
 
-  // We don't call stack->stopJSSampling() here; there's no point doing
-  // that for a JS thread that is in the process of disappearing.
+  // We don't call info->StopJSSampling() here; there's no point doing that for
+  // a JS thread that is in the process of disappearing.
 
-  stack->mContext = nullptr;
+  info->mContext = nullptr;
+}
+
+void*
+profiler_get_stack_top()
+{
+  PSAutoLock lock(gPSMutex);
+  ThreadInfo* threadInfo = FindLiveThreadInfo(lock);
+  if (threadInfo) {
+    return threadInfo->StackTop();
+  }
+  return nullptr;
 }
 
 // END externally visible functions

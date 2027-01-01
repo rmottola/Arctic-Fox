@@ -36,7 +36,7 @@
 #include <vector>
 #include "GeckoProfiler.h"              // for GeckoProfiler
 #ifdef MOZ_GECKO_PROFILER
-#include "ProfilerMarkers.h"            // for ProfilerMarkers
+#include "ProfilerMarkerPayload.h"      // for LayerTranslationPayload
 #endif
 
 #define CULLING_LOG(...)
@@ -72,9 +72,12 @@ DrawLayerInfo(const RenderTargetIntRect& aClipRect,
   uint32_t maxWidth = std::min<uint32_t>(visibleRegion.GetBounds().width, 500);
 
   IntPoint topLeft = visibleRegion.ToUnknownRegion().GetBounds().TopLeft();
-  aManager->GetTextRenderer()->RenderText(ss.str().c_str(), topLeft,
-                                          aLayer->GetEffectiveTransform(), 16,
-                                          maxWidth);
+  aManager->GetTextRenderer()->RenderText(
+    aManager->GetCompositor(),
+    ss.str().c_str(),
+    topLeft,
+    aLayer->GetEffectiveTransform(), 16,
+    maxWidth);
 }
 
 static void
@@ -429,9 +432,9 @@ RenderLayers(ContainerT* aContainer, LayerManagerComposite* aManager,
       // should only occur transiently.
       EffectChain effectChain(layer);
       effectChain.mPrimaryEffect = new EffectSolidColor(color);
-      aManager->GetCompositor()->DrawQuad(gfx::Rect(layer->GetLayerBounds()), clipRect,
-                                          effectChain, layer->GetEffectiveOpacity(),
-                                          layer->GetEffectiveTransform());
+      aManager->GetCompositor()->DrawGeometry(gfx::Rect(layer->GetLayerBounds()), clipRect,
+                                              effectChain, layer->GetEffectiveOpacity(),
+                                              layer->GetEffectiveTransform(), Nothing());
     }
 
     if (layerToRender->HasLayerBeenComposited()) {

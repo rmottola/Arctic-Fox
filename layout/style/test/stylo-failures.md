@@ -31,17 +31,17 @@ Any line which doesn't follow the format above would be ignored like comment.
   * test_bug1089417.html [1] **disabled**
   * test_bug418986-2.html: matchMedia support [3]
   * test_bug453896_deck.html: &lt;style media&gt; support [8]
-  * test_media_queries.html [1]
+  * test_media_queries.html [684]
   * test_media_queries_dynamic.html [17]
   * test_media_queries_dynamic_xbl.html [2]
   * test_webkit_device_pixel_ratio.html: -webkit-device-pixel-ratio [3]
 * test_all_shorthand.html: all shorthand servo/servo#15055 [*]
 * Animation support:
   * test_animations.html [277]
-  * test_animations_async_tests.html [3]
+  * test_animations_async_tests.html [2]
   * test_animations_dynamic_changes.html [1]
   * test_bug716226.html [1]
-  * test_flexbox_flex_grow_and_shrink.html [16]
+  * test_flexbox_flex_grow_and_shrink.html [8]
   * OMTA
     * test_animations_effect_timing_duration.html [1]
     * test_animations_effect_timing_enddelay.html [1]
@@ -63,10 +63,6 @@ Any line which doesn't follow the format above would be ignored like comment.
     * test_value_storage.html `animation` [1078]
 * test_any_dynamic.html: -moz-any pseudo class [2]
 * CSSOM support:
-  * @namespace ##easy##
-    * test_at_rule_parse_serialize.html [1]
-    * test_bug765590.html [1]
-    * test_font_face_parser.html `@namespace` [1]
   * @import
     * test_bug221428.html [1]
   * @media
@@ -124,7 +120,7 @@ Any line which doesn't follow the format above would be ignored like comment.
   * ... ` width` [1]
   * test_value_storage.html `'auto' on 'min-` [4]
 * test_compute_data_with_start_struct.html `timing-function`: incorrectly computing keywords to bezier function servo/servo#15086 [2]
-* test_condition_text.html: @-moz-document, CSSOM support of @media, @support [2]
+* test_condition_text.html: @-moz-document, CSSOM support of @media, @support [7]
 * @counter-style support:
   * test_counter_descriptor_storage.html [1]
   * test_counter_style.html [1]
@@ -165,26 +161,11 @@ Any line which doesn't follow the format above would be ignored like comment.
   * test_value_storage.html `'grid` [*]
 * test_hover_quirk.html: hover quirks [6]
 * url value from decl setter bug 1330503
-  * test_compute_data_with_start_struct.html `-moz-binding` [2]
-  * ... `border-image-source` [2]
-  * ... `background-image` [2]
-  * ... `clip-path` [2]
-  * ... `filter` [2]
-  * ... `list-style-image` [2]
+  * test_compute_data_with_start_struct.html `border-image-source` [2]
   * ... `mask-image` [2]
-  * test_inherit_computation.html `-moz-binding` [2]
-  * ... `border-image` [8]
-  * ... `background-image` [2]
-  * ... `clip-path` [2]
-  * ... `filter` [4]
-  * ... `list-style-image` [4]
+  * test_inherit_computation.html `border-image` [2]
   * ... `mask-image` [4]
-  * test_initial_computation.html `-moz-binding` [4]
-  * ... `border-image` [16]
-  * ... `background-image` [4]
-  * ... `clip-path` [4]
-  * ... `filter'` [8]
-  * ... `list-style-image` [2]
+  * test_initial_computation.html `border-image` [4]
   * ... `mask-image` [8]
 * Unimplemented prefixed properties:
   * -moz-border-*-colors
@@ -330,19 +311,8 @@ Any line which doesn't follow the format above would be ignored like comment.
 * Properties implemented but not in geckolib:
   * counter-reset property:
     * test_bug829816.html [8]
-    * test_compute_data_with_start_struct.html `counter-reset` [2]
-    * test_inherit_computation.html `counter-reset` [2]
-    * test_inherit_storage.html `counter-reset` [2]
-    * test_initial_computation.html `counter-reset` [4]
-    * test_initial_storage.html `counter-reset` [4]
     * test_value_storage.html `counter-reset` [30]
   * counter-increment property:
-    * test_parse_ident.html [133]
-    * test_compute_data_with_start_struct.html `counter-increment` [2]
-    * test_inherit_computation.html `counter-increment` [2]
-    * test_inherit_storage.html `counter-increment` [2]
-    * test_initial_computation.html `counter-increment` [4]
-    * test_initial_storage.html `counter-increment` [4]
     * test_value_storage.html `counter-increment` [30]
   * clip property
     * test_compute_data_with_start_struct.html `clip` [2]
@@ -521,9 +491,7 @@ Any line which doesn't follow the format above would be ignored like comment.
     * test_selectors.html `TypeError` [1]
 * issues arround font shorthand servo/servo#15032 servo/servo#15036
   * test_bug377947.html [2]
-  * test_inherit_storage.html `for property 'font-` [2]
-  * test_initial_storage.html `for property 'font-` [1]
-  * test_value_storage.html `'font'` [171]
+  * test_value_storage.html `'font'` [144]
   * test_shorthand_property_getters.html `font shorthand` [2]
   * test_system_font_serialization.html [11]
 * test_value_storage.html `font-size: calc(`: clamp negative value servo/servo#15296 [4]
@@ -570,7 +538,7 @@ Any line which doesn't follow the format above would be ignored like comment.
   * test_units_length.html [5]
   * test_units_time.html [1]
 * insertRule / deleteRule don't work bug 1336863
-  * test_rule_insertion.html [16]
+  * test_rule_insertion.html [7]
 * @-moz-document support
   * test_rule_serialization.html [2]
 * getComputedStyle style doesn't contain custom properties bug 1336891

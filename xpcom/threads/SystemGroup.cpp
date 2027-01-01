@@ -12,7 +12,7 @@
 
 using namespace mozilla;
 
-class SystemGroupImpl final : public ValidatingDispatcher
+class SystemGroupImpl final : public SchedulerGroup
 {
 public:
   SystemGroupImpl();
@@ -53,7 +53,7 @@ SystemGroupImpl::InitStatic()
 /* static */ void
 SystemGroupImpl::ShutdownStatic()
 {
-  sSingleton->Shutdown();
+  sSingleton->Shutdown(true);
   sSingleton = nullptr;
 }
 

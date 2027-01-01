@@ -10,10 +10,13 @@ include protocol PContent;
 include protocol PJavaScript;
 include protocol PFileDescriptorSet;
 include protocol PChildToParentStream;
+include protocol PMemoryStream;
 include protocol PParentToChildStream;
+include protocol PIPCBlobInputStream;
 
 include DOMTypes;
 include JavaScriptTypes;
+include ProtocolTypes;
 include PTabContext;
 
 using class IPC::Principal from "mozilla/dom/PermissionMessageUtils.h";
@@ -42,10 +45,24 @@ nested(upto inside_cpow) sync protocol PContentBridge
     manages PFileDescriptorSet;
     manages PJavaScript;
     manages PChildToParentStream;
+    manages PMemoryStream;
     manages PParentToChildStream;
+    manages PIPCBlobInputStream;
 
 child:
     async PParentToChildStream();
+
+child:
+   /**
+     * Sending an activate message moves focus to the child.
+     */
+    async Activate(PBrowser aTab);
+
+    async Deactivate(PBrowser aTab);
+
+    async ParentActivated(PBrowser aTab, bool aActivated);
+
+    async PIPCBlobInputStream(nsID aID, uint64_t aSize);
 
 parent:
     sync SyncMessage(nsString aMessage, ClonedMessageData aData,
@@ -55,6 +72,8 @@ parent:
     async PJavaScript();
 
     async PChildToParentStream();
+
+    async PMemoryStream(uint64_t aSize);
 
 both:
     // Both the parent and the child can construct the PBrowser.

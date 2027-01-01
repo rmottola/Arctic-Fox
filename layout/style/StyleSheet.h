@@ -20,20 +20,24 @@
 class nsIDocument;
 class nsINode;
 class nsIPrincipal;
-class nsMediaList;
+class nsCSSRuleProcessor;
 
 namespace mozilla {
 
+struct ChildSheetListBuilder;
 class CSSStyleSheet;
 class ServoStyleSheet;
 struct StyleSheetInfo;
 
 namespace dom {
 class CSSRuleList;
+class MediaList;
 class SRIMetadata;
 } // namespace dom
 
 namespace css {
+class GroupRule;
+class ImportRule;
 class Rule;
 }
 
@@ -106,6 +110,13 @@ public:
   inline bool IsApplicable() const;
   inline bool HasRules() const;
 
+  virtual already_AddRefed<StyleSheet> Clone(StyleSheet* aCloneParent,
+                                             css::ImportRule* aCloneOwnerRule,
+                                             nsIDocument* aCloneDocument,
+                                             nsINode* aCloneOwningNode) const = 0;
+
+  virtual bool IsModified() const = 0;
+
   // style sheet owner info
   enum DocumentAssociationMode {
     // OwnedByDocument means mDocument owns us (possibly via a chain of other
@@ -120,13 +131,15 @@ public:
     return mDocumentAssociationMode == OwnedByDocument;
   }
   // aDocument must not be null.
-  inline void SetAssociatedDocument(nsIDocument* aDocument,
-                                    DocumentAssociationMode aMode);
-  inline void ClearAssociatedDocument();
+  void SetAssociatedDocument(nsIDocument* aDocument,
+                             DocumentAssociationMode aMode);
+  void ClearAssociatedDocument();
   nsINode* GetOwnerNode() const { return mOwningNode; }
-  inline StyleSheet* GetParentSheet() const;
+  inline StyleSheet* GetParentSheet() const { return mParent; }
 
-  inline void AppendStyleSheet(StyleSheet* aSheet);
+  void AppendStyleSheet(StyleSheet* aSheet);
+
+  StyleSheet* GetFirstChild() const;
 
   // Principal() never returns a null pointer.
   inline nsIPrincipal* Principal() const;
@@ -138,7 +151,7 @@ public:
   inline void SetPrincipal(nsIPrincipal* aPrincipal);
 
   void SetTitle(const nsAString& aTitle) { mTitle = aTitle; }
-  void SetMedia(nsMediaList* aMedia);
+  void SetMedia(dom::MediaList* aMedia);
 
   // Get this style sheet's CORS mode
   inline CORSMode GetCORSMode() const;
@@ -147,9 +160,9 @@ public:
   // Get this style sheet's integrity metadata
   inline void GetIntegrity(dom::SRIMetadata& aResult) const;
 
-  inline size_t SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const;
+  virtual size_t SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const;
 #ifdef DEBUG
-  inline void List(FILE* aOut = stdout, int32_t aIndex = 0) const;
+  virtual void List(FILE* aOut = stdout, int32_t aIndex = 0) const;
 #endif
 
   // WebIDL StyleSheet API
@@ -158,7 +171,7 @@ public:
   // GetOwnerNode is defined above.
   inline StyleSheet* GetParentStyleSheet() const;
   // The XPCOM GetTitle is fine for WebIDL.
-  nsMediaList* Media();
+  dom::MediaList* Media();
   bool Disabled() const { return mDisabled; }
   // The XPCOM SetDisabled is fine for WebIDL.
 
@@ -200,6 +213,10 @@ public:
   inline void WillDirty();
   inline void DidDirty();
 
+  nsresult DeleteRuleFromGroup(css::GroupRule* aGroup, uint32_t aIndex);
+  nsresult InsertRuleIntoGroup(const nsAString& aRule,
+                               css::GroupRule* aGroup, uint32_t aIndex);
+
 private:
   // Get a handle to the various stylesheet bits which live on the 'inner' for
   // gecko stylesheets and live on the StyleSheet for Servo stylesheets.
@@ -214,6 +231,8 @@ private:
                          ErrorResult& aRv);
 
 protected:
+  void UnparentChildren();
+
   // Return success if the subject principal subsumes the principal of our
   // inner, error otherwise.  This will also succeed if the subject has
   // UniversalXPConnect or if access is allowed by CORS.  In the latter case,
@@ -227,11 +246,20 @@ protected:
   // Called from SetEnabled when the enabled state changed.
   void EnabledStateChanged();
 
+  // Unlink our inner, if needed, for cycle collection
+  virtual void UnlinkInner();
+  // Traverse our inner, if needed, for cycle collection
+  virtual void TraverseInner(nsCycleCollectionTraversalCallback &);
+
+  StyleSheet*           mParent;    // weak ref
+
   nsString              mTitle;
   nsIDocument*          mDocument; // weak ref; parents maintain this for their children
   nsINode*              mOwningNode; // weak ref
 
-  RefPtr<nsMediaList> mMedia;
+  RefPtr<dom::MediaList> mMedia;
+
+  RefPtr<StyleSheet> mNext;
 
   // mParsingMode controls access to nonstandard style constructs that
   // are not safe for use on the public Web but necessary in UA sheets
@@ -245,6 +273,19 @@ protected:
   // the sense that if it's known-live then we're known-live).  Always
   // NotOwnedByDocument when mDocument is null.
   DocumentAssociationMode mDocumentAssociationMode;
+
+  // Core information we get from parsed sheets, which are shared amongst
+  // StyleSheet clones.
+  StyleSheetInfo* mInner;
+
+  friend class ::nsCSSRuleProcessor;
+  friend struct mozilla::ChildSheetListBuilder;
+
+  // Make CSSStyleSheet and ServoStyleSheet friends so they can access
+  // protected members of other StyleSheet objects (useful for iterating
+  // through children).
+  friend class mozilla::CSSStyleSheet;
+  friend class mozilla::ServoStyleSheet;
 };
 
 } // namespace mozilla

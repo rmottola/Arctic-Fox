@@ -65,12 +65,13 @@ NS_IMPL_QUERY_INTERFACE0(MediaResource)
 ChannelMediaResource::ChannelMediaResource(MediaResourceCallback* aCallback,
                                            nsIChannel* aChannel,
                                            nsIURI* aURI,
-                                           const MediaContainerType& aContainerType)
+                                           const MediaContainerType& aContainerType,
+                                           bool aIsPrivateBrowsing)
   : BaseMediaResource(aCallback, aChannel, aURI, aContainerType),
     mOffset(0),
     mReopenOnError(false),
     mIgnoreClose(false),
-    mCacheStream(this),
+    mCacheStream(this, aIsPrivateBrowsing),
     mLock("ChannelMediaResource.mLock"),
     mIgnoreResume(false),
     mSuspendAgent(mChannel)
@@ -185,9 +186,9 @@ ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
   bool seekable = false;
   if (hc) {
     uint32_t responseStatus = 0;
-    hc->GetResponseStatus(&responseStatus);
+    Unused << hc->GetResponseStatus(&responseStatus);
     bool succeeded = false;
-    hc->GetRequestSucceeded(&succeeded);
+    Unused << hc->GetRequestSucceeded(&succeeded);
 
     if (!succeeded && NS_SUCCEEDED(status)) {
       // HTTP-level error (e.g. 4xx); treat this as a fatal network-level error.
@@ -214,8 +215,8 @@ ChannelMediaResource::OnStartRequest(nsIRequest* aRequest)
     }
 
     nsAutoCString ranges;
-    hc->GetResponseHeader(NS_LITERAL_CSTRING("Accept-Ranges"),
-                          ranges);
+    Unused << hc->GetResponseHeader(NS_LITERAL_CSTRING("Accept-Ranges"),
+                                    ranges);
     bool acceptsRanges = ranges.EqualsLiteral("bytes");
     // True if this channel will not return an unbounded amount of data
     bool dataIsBounded = false;
@@ -1484,7 +1485,8 @@ int64_t FileMediaResource::Tell()
 }
 
 already_AddRefed<MediaResource>
-MediaResource::Create(MediaResourceCallback* aCallback, nsIChannel* aChannel)
+MediaResource::Create(MediaResourceCallback* aCallback,
+                      nsIChannel* aChannel, bool aIsPrivateBrowsing)
 {
   NS_ASSERTION(NS_IsMainThread(),
                "MediaResource::Open called on non-main thread");
@@ -1503,13 +1505,35 @@ MediaResource::Create(MediaResourceCallback* aCallback, nsIChannel* aChannel)
     return nullptr;
   }
 
-  nsCOMPtr<nsIFileChannel> fc = do_QueryInterface(aChannel);
   RefPtr<MediaResource> resource;
-  if (fc || IsBlobURI(uri)) {
+
+  // Let's try to create a FileMediaResource in case the channel is a nsIFile
+  nsCOMPtr<nsIFileChannel> fc = do_QueryInterface(aChannel);
+  if (fc) {
     resource = new FileMediaResource(aCallback, aChannel, uri, *containerType);
-  } else {
-    resource = new ChannelMediaResource(aCallback, aChannel, uri, *containerType);
   }
+
+  // If the URL is blobURL with a seekable inputStream, we can still use a
+  // FileMediaResource. This basically means that the blobURL and its Blob have
+  // been created in the current process.
+
+  if (!resource) {
+    nsCOMPtr<nsIInputStream> stream;
+    nsCOMPtr<nsISeekableStream> seekableStream;
+    if (IsBlobURI(uri) &&
+        NS_SUCCEEDED(NS_GetStreamForBlobURI(uri, getter_AddRefs(stream))) &&
+        (seekableStream = do_QueryInterface(stream))) {
+      resource =
+        new FileMediaResource(aCallback, aChannel, uri, *containerType);
+    }
+  }
+
+  if (!resource) {
+    resource =
+      new ChannelMediaResource(aCallback, aChannel, uri, *containerType,
+                               aIsPrivateBrowsing);
+  }
+
   return resource.forget();
 }
 
